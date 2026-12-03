@@ -1,0 +1,439 @@
+"use client";
+
+import { useEffect, useRef, useState, type JSX } from "react";
+import Link from "next/link";
+import {
+  Camera,
+  Check,
+  Loader2,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+  UserPlus,
+} from "lucide-react";
+import { CameraCaptureModal } from "@/components/CameraCaptureModal";
+import { createPerson } from "@/lib/api";
+import { getFaceColor } from "@/lib/face-colors";
+import type { ReferenceUploaderProps } from "@/types/components";
+import type { Person } from "@/types/face-search";
+
+const THRESHOLD_PRESETS = [
+  { label: "Broad", value: 0.3 },
+  { label: "Balanced", value: 0.4 },
+  { label: "Strict", value: 0.55 },
+];
+
+export function ReferenceUploader({
+  threshold,
+  onThresholdChange,
+  selectedFaceIndices,
+  onSelectFaceIndices,
+  detectedFaces,
+  refDimensions,
+  isSearching,
+  onSearch,
+}: ReferenceUploaderProps): JSX.Element {
+  const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [personName, setPersonName] = useState("");
+  const [isSavingPerson, setIsSavingPerson] = useState(false);
+  const [savedPerson, setSavedPerson] = useState<Person | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  function handleFileChange(nextFile: File | null): void {
+    if (!nextFile) return;
+    setFile(nextFile);
+    setSavedPerson(null);
+    setSaveError(null);
+    onSelectFaceIndices([0]);
+    onSearch(nextFile, [0], threshold);
+  }
+
+  async function handleSavePerson(): Promise<void> {
+    const clean = personName.trim();
+    if (!file || !clean || isSavingPerson) return;
+    setIsSavingPerson(true);
+    setSaveError(null);
+    try {
+      const targetIndex = selectedFaceIndices[0] ?? 0;
+      const created = await createPerson(file, clean, targetIndex);
+      setSavedPerson(created);
+      setPersonName("");
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : "Failed to save person"
+      );
+    } finally {
+      setIsSavingPerson(false);
+    }
+  }
+
+  function handleFaceClick(index: number) {
+    const next = [index];
+    onSelectFaceIndices(next);
+    if (file) {
+      onSearch(file, next, threshold);
+    }
+  }
+
+  function handleSelectAllFaces() {
+    const allIndices = detectedFaces.map((f) => f.index);
+    onSelectFaceIndices(allIndices);
+    if (file) {
+      onSearch(file, allIndices, threshold);
+    }
+  }
+
+  function handlePresetClick(val: number) {
+    onThresholdChange(val);
+    if (file) {
+      onSearch(file, selectedFaceIndices, val);
+    }
+  }
+
+  return (
+    <section className="rounded-2xl border border-white/[0.08] bg-zinc-900/70 p-5 shadow-xl shadow-black/20">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold text-zinc-100">
+            Reference Face
+          </h2>
+          <p className="text-xs text-zinc-400">
+            Upload a single portrait or capture from your camera
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setCameraOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-zinc-950/70 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/40 hover:bg-zinc-800"
+        >
+          <Camera className="h-3.5 w-3.5 text-emerald-400" />
+          Use Camera
+        </button>
+      </div>
+
+      <div className="grid gap-6 md:grid-cols-[240px_1fr]">
+        <div
+          onClick={() => inputRef.current?.click()}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const dropped = e.dataTransfer.files?.[0] ?? null;
+            handleFileChange(dropped);
+          }}
+          className="group relative flex aspect-square w-full cursor-pointer items-center justify-center overflow-hidden rounded-xl border border-dashed border-zinc-700/80 bg-zinc-950/90 transition hover:border-sky-500/80"
+        >
+          <input
+            ref={inputRef}
+            type="file"
+            accept="image/*,.heic,.heif"
+            className="hidden"
+            onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
+          />
+          {previewUrl ? (
+            <div className="flex h-full w-full items-center justify-center p-1">
+              <div
+                className="relative max-h-full max-w-full"
+                style={
+                  refDimensions
+                    ? refDimensions.width >= refDimensions.height
+                      ? {
+                          width: "100%",
+                          aspectRatio: `${refDimensions.width} / ${refDimensions.height}`,
+                        }
+                      : {
+                          height: "100%",
+                          aspectRatio: `${refDimensions.width} / ${refDimensions.height}`,
+                        }
+                    : { width: "100%", height: "100%" }
+                }
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={previewUrl}
+                  alt="Reference preview"
+                  className="h-full w-full object-contain"
+                />
+                {refDimensions &&
+                  detectedFaces.map((face) => {
+                    const [x1, y1, x2, y2] = face.bbox;
+                    const left = (x1 / refDimensions.width) * 100;
+                    const top = (y1 / refDimensions.height) * 100;
+                    const width = ((x2 - x1) / refDimensions.width) * 100;
+                    const height = ((y2 - y1) / refDimensions.height) * 100;
+                    const active = selectedFaceIndices.includes(face.index);
+                    const color = getFaceColor(
+                      face.index,
+                      detectedFaces.length > 1
+                    );
+                    return (
+                      <button
+                        key={face.index}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleFaceClick(face.index);
+                        }}
+                        title={`Face #${face.index + 1} (${Math.round(face.det_score * 100)}%)`}
+                        className="absolute rounded-md border-2 transition"
+                        style={{
+                          left: `${left}%`,
+                          top: `${top}%`,
+                          width: `${width}%`,
+                          height: `${height}%`,
+                          borderColor: active
+                            ? color.hex
+                            : "rgba(255,255,255,0.45)",
+                          backgroundColor: active
+                            ? `${color.hex}22`
+                            : "transparent",
+                          boxShadow: active
+                            ? `0 0 0 1px rgba(0,0,0,0.45)`
+                            : "none",
+                        }}
+                      />
+                    );
+                  })}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-2 p-5 text-center text-zinc-400">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-zinc-900 ring-1 ring-white/[0.08] transition group-hover:ring-sky-500/50">
+                <Upload className="h-4 w-4 text-zinc-400 group-hover:text-sky-400" />
+              </div>
+              <span className="text-xs font-medium text-zinc-200">
+                Drop reference photo
+              </span>
+              <span className="text-[11px] text-zinc-500">
+                or click to browse
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCameraOpen(true);
+                }}
+                className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-emerald-500/40 hover:bg-zinc-800"
+              >
+                <Camera className="h-3 w-3 text-emerald-400" />
+                Use Camera
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-col justify-between gap-4">
+          <div className="space-y-4">
+            {detectedFaces.length > 1 && (
+              <div className="rounded-xl border border-white/[0.06] bg-zinc-950/70 p-3">
+                <p className="mb-2 text-xs text-zinc-400">
+                  {detectedFaces.length} faces found — pick target:
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {detectedFaces.map((face) => {
+                    const isSingleActive =
+                      selectedFaceIndices.length === 1 &&
+                      selectedFaceIndices[0] === face.index;
+                    const isIncluded = selectedFaceIndices.includes(face.index);
+                    const color = getFaceColor(face.index, true);
+                    return (
+                      <button
+                        key={face.index}
+                        type="button"
+                        onClick={() => handleFaceClick(face.index)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                          isSingleActive
+                            ? "border-white/30 bg-zinc-800 text-zinc-50"
+                            : isIncluded
+                              ? "border-white/15 bg-zinc-900 text-zinc-200"
+                              : "border-transparent bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                        }`}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: color.hex }}
+                        />
+                        Face #{face.index + 1}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={handleSelectAllFaces}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      selectedFaceIndices.length === detectedFaces.length
+                        ? "bg-emerald-500 text-zinc-950"
+                        : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                    }`}
+                  >
+                    All Faces
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1.5 font-medium text-zinc-300">
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+                  Similarity Threshold
+                </span>
+                <span className="rounded-md bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-sky-300">
+                  {threshold.toFixed(2)}
+                </span>
+              </div>
+
+              <input
+                type="range"
+                min="0.20"
+                max="0.80"
+                step="0.02"
+                value={threshold}
+                onChange={(e) => onThresholdChange(parseFloat(e.target.value))}
+                className="w-full accent-sky-500"
+              />
+
+              <div className="flex flex-wrap gap-2">
+                {THRESHOLD_PRESETS.map((preset) => {
+                  const active = Math.abs(threshold - preset.value) < 0.015;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => handlePresetClick(preset.value)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                        active
+                          ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                          : "border-white/[0.06] bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {preset.label} ({preset.value.toFixed(2)})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={!file || isSearching}
+              onClick={() =>
+                file && onSearch(file, selectedFaceIndices, threshold)
+              }
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isSearching ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Searching Faces...
+                </>
+              ) : (
+                <>
+                  {file ? (
+                    <Search className="h-4 w-4" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" />
+                  )}
+                  Find Matching Photos
+                </>
+              )}
+            </button>
+            {file && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => inputRef.current?.click()}
+                  className="rounded-xl border border-white/[0.1] bg-zinc-950/70 px-4 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+                >
+                  Change Photo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCameraOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-zinc-950/70 px-4 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+                >
+                  <Camera className="h-3.5 w-3.5 text-emerald-400" />
+                  Retake
+                </button>
+              </>
+            )}
+          </div>
+
+          {file && detectedFaces.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-zinc-950/60 p-2.5">
+              <UserPlus className="ml-1 h-4 w-4 shrink-0 text-emerald-400" />
+              <input
+                type="text"
+                value={personName}
+                onChange={(e) => {
+                  setPersonName(e.target.value);
+                  if (savedPerson) setSavedPerson(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSavePerson();
+                  }
+                }}
+                placeholder={
+                  detectedFaces.length > 1
+                    ? `Name Face #${(selectedFaceIndices[0] ?? 0) + 1} to save in People...`
+                    : "Save this person to People (e.g. Alice)..."
+                }
+                className="min-w-[180px] flex-1 bg-transparent px-1.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={!personName.trim() || isSavingPerson}
+                onClick={() => void handleSavePerson()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {isSavingPerson ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Saving...
+                  </>
+                ) : (
+                  "Save to People"
+                )}
+              </button>
+              {savedPerson && (
+                <Link
+                  href={`/people/${savedPerson.id}`}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/25"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Saved {savedPerson.name} ({savedPerson.photo_count})
+                </Link>
+              )}
+              {saveError && (
+                <span className="text-xs text-red-400">{saveError}</span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <CameraCaptureModal
+        open={cameraOpen}
+        onClose={() => setCameraOpen(false)}
+        onCapture={handleFileChange}
+      />
+    </section>
+  );
+}

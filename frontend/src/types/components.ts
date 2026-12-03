@@ -1,0 +1,104 @@
+import type { ReactNode } from "react";
+import type {
+  LibraryStats,
+  ReferenceFace,
+  SearchMatch,
+  SyncedFolder,
+} from "@/types/face-search";
+
+export type SortField = "date" | "similarity";
+export type SortOrder = "asc" | "desc";
+export type ViewMode = "timeline" | "masonry" | "grid";
+
+export interface DateGroup {
+  key: string;
+  label: string;
+  items: { match: SearchMatch; globalIndex: number }[];
+}
+
+export interface JustifiedRow {
+  height: number;
+  items: {
+    match: SearchMatch;
+    globalIndex: number;
+    width: number;
+  }[];
+}
+
+export interface CameraCaptureModalProps {
+  open: boolean;
+  onClose: () => void;
+  onCapture: (file: File) => void;
+}
+
+export interface ConfirmDeleteModalProps {
+  open: boolean;
+  title: string;
+  description: ReactNode;
+  warning: ReactNode;
+  confirmLabel?: string;
+  isDeleting: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export interface DeleteFolderModalProps {
+  folder: SyncedFolder | null;
+  isDeleting: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export interface FolderScannerProps {
+  stats: LibraryStats | null;
+  onScanComplete: () => void;
+}
+
+export interface PageTransitionProps {
+  children: ReactNode;
+  className?: string;
+}
+
+export interface PhotoLightboxProps {
+  matches: SearchMatch[];
+  activeIndex: number | null;
+  onSelectIndex: (index: number | null) => void;
+}
+
+export interface PhotoTimelineViewProps {
+  matches: SearchMatch[];
+  groupByDate?: boolean;
+  showBoxes?: boolean;
+  isMultiFace?: boolean;
+  onSelectMatch: (match: SearchMatch, globalIndex: number) => void;
+}
+
+export interface ReferenceUploaderProps {
+  threshold: number;
+  onThresholdChange: (value: number) => void;
+  selectedFaceIndices: number[];
+  onSelectFaceIndices: (indices: number[]) => void;
+  detectedFaces: ReferenceFace[];
+  refDimensions: { width: number; height: number } | null;
+  isSearching: boolean;
+  onSearch: (file: File, faceIndices: number[], threshold: number) => void;
+}
+
+export interface ResultsGridProps {
+  matches: SearchMatch[];
+  hasSearched: boolean;
+  isSearching?: boolean;
+  totalIndexedFaces: number;
+  searchMs: number | null;
+  isMultiFace: boolean;
+  sortBy: SortField;
+  sortOrder: SortOrder;
+  onSortChange: (sortBy: SortField, sortOrder: SortOrder) => void;
+  onSelectMatch: (match: SearchMatch, sortedList: SearchMatch[]) => void;
+}
+
+export interface SidebarProps {
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  stats: LibraryStats | null;
+}

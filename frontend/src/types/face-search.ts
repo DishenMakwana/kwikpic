@@ -1,0 +1,123 @@
+export interface ScanProgress {
+  status: "idle" | "running" | "completed" | "cancelled" | "error";
+  folder_path: string | null;
+  processed: number;
+  total: number;
+  indexed_new: number;
+  skipped: number;
+  faces_found: number;
+  errors: number;
+  current_file: string | null;
+  message: string | null;
+}
+
+export interface SyncedFolder {
+  id: number;
+  folder_path: string;
+  display_name: string | null;
+  photo_count: number;
+  face_count: number;
+  last_synced_at: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface LibraryStats {
+  photo_count: number;
+  face_count: number;
+  synced_folders: SyncedFolder[];
+  scan: ScanProgress;
+}
+
+export interface ReferenceFace {
+  index: number;
+  bbox: [number, number, number, number];
+  det_score: number;
+}
+
+export interface MatchedFaceBox {
+  ref_index: number;
+  bbox: [number, number, number, number];
+  similarity: number;
+}
+
+export interface SearchMatch {
+  photo_id: number;
+  path: string;
+  filename: string;
+  width: number;
+  height: number;
+  taken_at: string | null;
+  file_size: number;
+  camera_make: string | null;
+  camera_model: string | null;
+  format: string | null;
+  lens_make?: string | null;
+  lens_model?: string | null;
+  focal_length?: number | null;
+  focal_length_35mm?: number | null;
+  f_number?: number | null;
+  exposure_time?: string | null;
+  iso?: number | null;
+  flash?: string | null;
+  white_balance?: string | null;
+  gps_latitude?: number | null;
+  gps_longitude?: number | null;
+  gps_altitude?: number | null;
+  offset_time?: string | null;
+  software?: string | null;
+  artist?: string | null;
+  copyright?: string | null;
+  description?: string | null;
+  color_space?: string | null;
+  dpi_x?: number | null;
+  dpi_y?: number | null;
+  orientation?: number | null;
+  bbox: [number, number, number, number];
+  bboxes?: [number, number, number, number][];
+  matched_faces?: MatchedFaceBox[];
+  similarity: number;
+}
+
+export interface Person {
+  id: number;
+  name: string;
+  avatar_path: string | null;
+  is_pinned: boolean;
+  member_ids?: number[];
+  photo_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PersonTimelineResponse {
+  person: Person;
+  threshold: number;
+  matches: SearchMatch[];
+}
+
+export interface FaceColorStyle {
+  hex: string;
+}
+
+export interface MatchedPersonSummary {
+  ref_index: number;
+  person_id: number;
+  name: string;
+}
+
+export interface SearchResponse {
+  threshold: number;
+  selected_face_index: number;
+  selected_face_indices?: number[];
+  search_ms?: number;
+  used_precomputed?: boolean;
+  matched_people?: MatchedPersonSummary[];
+  reference: {
+    width: number;
+    height: number;
+    faces: ReferenceFace[];
+  };
+  total_indexed_faces: number;
+  matches: SearchMatch[];
+}
