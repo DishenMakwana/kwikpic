@@ -1,0 +1,18 @@
+# Python
+backend/.venv/
+backend/data/
+backend/.env
+backend/__pycache__/
+**/__pycache__/
+.pytest_cache/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+frontend/.env
+*.tsbuildinfo
+
+# macOS
+.DS_Store
