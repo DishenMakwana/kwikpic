@@ -1,0 +1,681 @@
+import asyncio
+import hashlib
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from PIL import ImageOps
+from pydantic import BaseModel, Field
+
+from app.config import settings
+from app.db import Database
+from app.services.face_engine import FaceEngine
+from app.services.image_loader import (
+    encode_jpeg_bytes,
+    load_pil_image,
+    pil_to_bgr,
+    save_face_avatar,
+    save_group_avatar,
+    save_thumbnail,
+)
+from app.services.indexer import FolderIndexer
+
+
+class IndexRequest(BaseModel):
+    folder_path: str
+    force: bool = False
+    concurrency: int = Field(default=settings.sync_concurrency, ge=1, le=16)
+
+
+class FolderRenameRequest(BaseModel):
+    display_name: str
+
+
+class PersonUpdateRequest(BaseModel):
+    name: str | None = None
+    is_pinned: bool | None = None
+
+
+class PersonGroupCreateRequest(BaseModel):
+    name: str
+    member_ids: list[int]
+
+
+def create_app(
+    database_url: str | None = None,
+    db_schema: str | None = None,
+    thumb_dir: Path | None = None,
+    engine: FaceEngine | None = None,
+) -> FastAPI:
+    """Build the FastAPI application with injectable dependencies for testing."""
+    db = Database(
+        database_url=database_url or settings.database_url,
+        schema=db_schema or settings.db_schema,
+    )
+    resolved_thumb_dir = thumb_dir or settings.thumb_dir
+    resolved_thumb_dir.mkdir(parents=True, exist_ok=True)
+    resolved_people_dir = resolved_thumb_dir.parent / "people"
+    resolved_people_dir.mkdir(parents=True, exist_ok=True)
+    face_engine = engine or FaceEngine(
+        model_name=settings.model_name,
+        det_size=settings.det_size,
+        det_thresh=settings.det_thresh,
+        tiled_detection=settings.tiled_detection,
+    )
+    indexer = FolderIndexer(db=db, engine=face_engine, thumb_dir=resolved_thumb_dir)
+
+    ref_cache: OrderedDict[str, tuple[int, int, list]] = OrderedDict()
+    ref_cache_lock = threading.Lock()
+    ref_cache_max = 16
+
+    def _filter_reference_faces(faces: list, min_score: float = 0.55) -> list:
+        if not faces:
+            return []
+        confident = [f for f in faces if f.det_score >= min_score]
+        return confident if confident else [faces[0]]
+
+    def _warm_up() -> None:
+        try:
+            face_engine.load()
+            db.load_all_face_records()
+        except Exception:
+            pass
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        warm_task = asyncio.create_task(asyncio.to_thread(_warm_up))
+        try:
+            yield
+        finally:
+            if not warm_task.done():
+                warm_task.cancel()
+            db.close()
+
+    app = FastAPI(title="kwikpic Local Face Search API", version="0.1.0", lifespan=lifespan)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3002",
+            "http://127.0.0.1:3002",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    def health() -> dict:
+        return {
+            "status": "ok",
+            "model": face_engine.model_name,
+            "providers": face_engine.providers,
+        }
+
+    @app.get("/api/stats")
+    async def stats() -> dict:
+        summary, synced_folders = await asyncio.gather(
+            asyncio.to_thread(db.get_summary_counts),
+            asyncio.to_thread(db.get_synced_folders),
+        )
+        return {
+            **summary,
+            "synced_folders": synced_folders,
+            "scan": indexer.progress.to_dict(),
+        }
+
+    @app.post("/api/index")
+    async def start_index(payload: IndexRequest) -> dict:
+        try:
+            progress = await indexer.start_scan(
+                payload.folder_path,
+                force=payload.force,
+                concurrency=payload.concurrency,
+            )
+            return progress.to_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/index/cancel")
+    def cancel_index() -> dict:
+        return indexer.cancel_scan().to_dict()
+
+    @app.patch("/api/folders/{folder_id}")
+    def rename_folder(folder_id: int, payload: FolderRenameRequest) -> dict:
+        try:
+            updated = db.rename_synced_folder(folder_id, payload.display_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Synced folder not found.")
+        return updated
+
+    def _cleanup_thumbnails(photo_ids: list[int]) -> None:
+        for pid in photo_ids:
+            thumb = resolved_thumb_dir / f"{pid}.jpg"
+            if thumb.exists():
+                thumb.unlink(missing_ok=True)
+
+    @app.delete("/api/folders/{folder_id}")
+    def delete_folder(folder_id: int, background_tasks: BackgroundTasks) -> dict:
+        deleted_photo_ids = db.delete_synced_folder(folder_id)
+        if deleted_photo_ids is None:
+            raise HTTPException(status_code=404, detail="Synced folder not found.")
+        if deleted_photo_ids:
+            background_tasks.add_task(_cleanup_thumbnails, deleted_photo_ids)
+        return {"status": "ok", "deleted_photos": len(deleted_photo_ids)}
+
+    @app.get("/api/index/events")
+    async def index_events() -> StreamingResponse:
+        return StreamingResponse(
+            indexer.event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/search")
+    async def search_faces(
+        file: UploadFile = File(...),
+        threshold: float = Form(settings.default_threshold),
+        face_index: int = Form(0),
+        face_indices: str | None = Form(None),
+    ) -> dict:
+        t_start = time.perf_counter()
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty image upload.")
+
+        raw_hash = hashlib.sha256(raw).hexdigest()
+
+        def _extract_reference():
+            with ref_cache_lock:
+                cached = ref_cache.get(raw_hash)
+                if cached is not None:
+                    ref_cache.move_to_end(raw_hash)
+                    return cached
+
+            pil_img = load_pil_image(raw)
+            w, h = pil_img.size
+            bgr = pil_to_bgr(pil_img)
+            faces = _filter_reference_faces(face_engine.extract_faces(bgr))
+            result = (w, h, faces)
+            with ref_cache_lock:
+                ref_cache[raw_hash] = result
+                ref_cache.move_to_end(raw_hash)
+                while len(ref_cache) > ref_cache_max:
+                    ref_cache.popitem(last=False)
+            return result
+
+        try:
+            (ref_width, ref_height, ref_faces), (records, matrix) = await asyncio.gather(
+                asyncio.to_thread(_extract_reference),
+                asyncio.to_thread(db.load_all_face_records),
+            )
+        except Exception as exc:
+            detail_msg = str(exc) or type(exc).__name__
+            raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}") from exc
+
+        if not ref_faces:
+            raise HTTPException(status_code=400, detail="No face detected in the reference image.")
+
+        # Parse single or multiple target face indices
+        selected_indices: list[int] = []
+        if face_indices:
+            for part in face_indices.split(","):
+                part = part.strip()
+                if part.isdigit():
+                    idx = max(0, min(int(part), len(ref_faces) - 1))
+                    if idx not in selected_indices:
+                        selected_indices.append(idx)
+        if not selected_indices:
+            selected_indices = [max(0, min(face_index, len(ref_faces) - 1))]
+
+        matched_people_by_ref: dict[int, dict] = {}
+        if threshold >= settings.precompute_min_threshold:
+            for r_idx in selected_indices:
+                saved = await asyncio.to_thread(
+                    db.find_matching_saved_person,
+                    ref_faces[r_idx].embedding,
+                    0.70,
+                )
+                if saved is not None:
+                    matched_people_by_ref[r_idx] = saved
+
+        used_precomputed = False
+        matches: list[dict] = []
+
+        if len(selected_indices) == 1 and selected_indices[0] in matched_people_by_ref:
+            person_id = matched_people_by_ref[selected_indices[0]]["id"]
+            matches = await asyncio.to_thread(
+                db.get_person_timeline, person_id, threshold
+            )
+            used_precomputed = True
+        else:
+            matches_by_photo: dict[int, dict] = {}
+
+            # Map photo_id -> { ref_idx -> [(face_id, sim, bbox, rec), ...] }
+            candidates: dict[int, dict[int, list[tuple[int, float, list[float], dict]]]] = {}
+            for r_idx in selected_indices:
+                if r_idx in matched_people_by_ref:
+                    person_id = matched_people_by_ref[r_idx]["id"]
+                    hits = await asyncio.to_thread(
+                        db.get_person_face_hits, person_id, threshold
+                    )
+                    used_precomputed = True
+                    for hit in hits:
+                        candidates.setdefault(hit["photo_id"], {}).setdefault(r_idx, []).append(
+                            (hit["face_id"], float(hit["similarity"]), hit["bbox"], hit)
+                        )
+                elif records:
+                    query_face = ref_faces[r_idx]
+                    sims = face_engine.cosine_similarities(query_face.embedding, matrix)
+                    for rec, sim in zip(records, sims.tolist()):
+                        if sim >= threshold:
+                            pid = rec["photo_id"]
+                            candidates.setdefault(pid, {}).setdefault(r_idx, []).append(
+                                (rec["face_id"], float(sim), rec["bbox"], rec)
+                            )
+
+            for pid, per_ref in candidates.items():
+                if len(per_ref) < len(selected_indices):
+                    continue
+
+                # Assign distinct target faces to each selected reference face (greedy by highest sim)
+                all_pairs: list[tuple[float, int, int, list[float], dict]] = []
+                for r_idx, face_hits in per_ref.items():
+                    for fid, sim, bbox, rec in face_hits:
+                        all_pairs.append((sim, r_idx, fid, bbox, rec))
+                all_pairs.sort(key=lambda x: x[0], reverse=True)
+
+                used_refs: set[int] = set()
+                used_faces: set[int] = set()
+                assigned: list[tuple[int, float, list[float], dict]] = []
+                for sim, r_idx, fid, bbox, rec in all_pairs:
+                    if r_idx in used_refs or fid in used_faces:
+                        continue
+                    used_refs.add(r_idx)
+                    used_faces.add(fid)
+                    assigned.append((r_idx, sim, bbox, rec))
+                    if len(assigned) == len(selected_indices):
+                        break
+
+                if len(assigned) < len(selected_indices):
+                    continue
+
+                # Collect ALL matching face occurrences in this photo (e.g. collages where
+                # the same person appears multiple times), assigning each face to its best ref_index
+                best_by_face: dict[int, tuple[int, float, list[float]]] = {}
+                for sim, r_idx, fid, bbox, _ in all_pairs:
+                    prev = best_by_face.get(fid)
+                    if prev is None or sim > prev[1]:
+                        best_by_face[fid] = (r_idx, sim, bbox)
+
+                all_matched_faces = sorted(
+                    [
+                        {
+                            "ref_index": r_idx,
+                            "bbox": bbox,
+                            "similarity": round(float(sim), 4),
+                        }
+                        for r_idx, sim, bbox in best_by_face.values()
+                    ],
+                    key=lambda item: item["similarity"],
+                    reverse=True,
+                )
+
+                avg_sim = sum(item[1] for item in assigned) / len(assigned)
+                sample_rec = assigned[0][3]
+                matches_by_photo[pid] = {
+                    "photo_id": pid,
+                    "path": sample_rec["path"],
+                    "filename": sample_rec["filename"],
+                    "width": sample_rec["width"],
+                    "height": sample_rec["height"],
+                    "taken_at": sample_rec["taken_at"],
+                    "file_size": sample_rec["file_size"],
+                    "camera_make": sample_rec["camera_make"],
+                    "camera_model": sample_rec["camera_model"],
+                    "format": sample_rec["format"],
+                    "lens_make": sample_rec["lens_make"],
+                    "lens_model": sample_rec["lens_model"],
+                    "focal_length": sample_rec["focal_length"],
+                    "focal_length_35mm": sample_rec["focal_length_35mm"],
+                    "f_number": sample_rec["f_number"],
+                    "exposure_time": sample_rec["exposure_time"],
+                    "iso": sample_rec["iso"],
+                    "flash": sample_rec["flash"],
+                    "white_balance": sample_rec["white_balance"],
+                    "gps_latitude": sample_rec["gps_latitude"],
+                    "gps_longitude": sample_rec["gps_longitude"],
+                    "gps_altitude": sample_rec["gps_altitude"],
+                    "offset_time": sample_rec["offset_time"],
+                    "software": sample_rec["software"],
+                    "artist": sample_rec["artist"],
+                    "copyright": sample_rec["copyright"],
+                    "description": sample_rec["description"],
+                    "color_space": sample_rec["color_space"],
+                    "dpi_x": sample_rec["dpi_x"],
+                    "dpi_y": sample_rec["dpi_y"],
+                    "orientation": sample_rec["orientation"],
+                    "bbox": assigned[0][2],
+                    "bboxes": [item["bbox"] for item in all_matched_faces],
+                    "matched_faces": all_matched_faces,
+                    "similarity": round(float(avg_sim), 4),
+                }
+
+            def _taken_ts(item: dict) -> float:
+                raw_ts = item.get("taken_at")
+                if isinstance(raw_ts, str):
+                    try:
+                        return datetime.fromisoformat(raw_ts).timestamp()
+                    except ValueError:
+                        return 0.0
+                return 0.0
+
+            matches = sorted(
+                matches_by_photo.values(),
+                key=lambda item: (_taken_ts(item), item["similarity"]),
+                reverse=True,
+            )
+
+        search_ms = round((time.perf_counter() - t_start) * 1000, 2)
+
+        return {
+            "threshold": threshold,
+            "selected_face_index": selected_indices[0],
+            "selected_face_indices": selected_indices,
+            "search_ms": search_ms,
+            "used_precomputed": used_precomputed,
+            "matched_people": [
+                {"ref_index": r_idx, "person_id": p["id"], "name": p["name"]}
+                for r_idx, p in sorted(matched_people_by_ref.items())
+            ],
+            "reference": {
+                "width": ref_width,
+                "height": ref_height,
+                "faces": [
+                    {"index": idx, "bbox": f.bbox, "det_score": f.det_score}
+                    for idx, f in enumerate(ref_faces)
+                ],
+            },
+            "total_indexed_faces": len(records),
+            "matches": matches,
+        }
+
+    @app.get("/api/thumbnails/{photo_id}")
+    def get_thumbnail(photo_id: int):
+        photo = db.get_photo(photo_id)
+        if not photo:
+            raise HTTPException(status_code=404, detail="Photo not found.")
+
+        thumb_file = resolved_thumb_dir / f"{photo_id}.jpg"
+        if not thumb_file.exists():
+            src = Path(photo["path"])
+            if not src.exists():
+                raise HTTPException(status_code=404, detail="Original photo missing on disk.")
+            pil_img = load_pil_image(src)
+            save_thumbnail(pil_img, thumb_file, max_size=settings.thumbnail_max_size)
+
+        return FileResponse(thumb_file, media_type="image/jpeg")
+
+    @app.get("/api/images/{photo_id}")
+    def get_image(photo_id: int):
+        photo = db.get_photo(photo_id)
+        if not photo:
+            raise HTTPException(status_code=404, detail="Photo not found.")
+
+        src = Path(photo["path"])
+        if not src.exists():
+            raise HTTPException(status_code=404, detail="Original photo missing on disk.")
+
+        ext = src.suffix.lower()
+        if ext in (".heic", ".heif"):
+            pil_img = load_pil_image(src)
+            return Response(content=encode_jpeg_bytes(pil_img), media_type="image/jpeg")
+
+        media_types = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+        }
+        return FileResponse(src, media_type=media_types.get(ext, "application/octet-stream"))
+
+    @app.post("/api/photos/{photo_id}/reveal")
+    def reveal_in_finder(photo_id: int) -> dict:
+        photo = db.get_photo(photo_id)
+        if not photo:
+            raise HTTPException(status_code=404, detail="Photo not found.")
+
+        src = Path(photo["path"])
+        if not src.exists():
+            raise HTTPException(status_code=404, detail="Original photo missing on disk.")
+
+        if sys.platform != "darwin":
+            raise HTTPException(status_code=501, detail="Reveal in Finder is only supported on macOS.")
+
+        try:
+            subprocess.run(["open", "-R", str(src)], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to open Finder: {exc}") from exc
+
+        return {"status": "ok", "path": str(src)}
+
+    @app.get("/api/people")
+    def list_people(threshold: float = settings.default_threshold) -> dict:
+        return {"people": db.list_people(min_similarity=threshold)}
+
+    @app.post("/api/people")
+    async def create_person(
+        file: UploadFile = File(...),
+        name: str = Form(...),
+        face_index: int = Form(0),
+    ) -> dict:
+        clean_name = name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="Person name is required.")
+
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty image upload.")
+
+        try:
+            pil_img = await asyncio.to_thread(load_pil_image, raw)
+            bgr = await asyncio.to_thread(pil_to_bgr, pil_img)
+            raw_faces = await asyncio.to_thread(face_engine.extract_faces, bgr)
+            ref_faces = _filter_reference_faces(raw_faces)
+        except Exception as exc:
+            detail_msg = str(exc) or type(exc).__name__
+            raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}") from exc
+
+        if not ref_faces:
+            raise HTTPException(status_code=400, detail="No face detected in the image.")
+
+        idx = max(0, min(face_index, len(ref_faces) - 1))
+        target_face = ref_faces[idx]
+
+        person = await asyncio.to_thread(db.create_person, clean_name, target_face.embedding)
+        person_id = person["id"]
+
+        avatar_file = resolved_people_dir / f"{person_id}.jpg"
+        await asyncio.to_thread(save_face_avatar, pil_img, target_face.bbox, avatar_file)
+        await asyncio.to_thread(db.update_person_avatar, person_id, str(avatar_file))
+
+        # Precompute matches against all currently indexed faces
+        records, matrix = await asyncio.to_thread(db.load_all_face_records)
+        if records:
+            sims = face_engine.cosine_similarities(target_face.embedding, matrix)
+            min_sim = float(settings.precompute_min_threshold)
+            match_rows = [
+                (person_id, rec["photo_id"], rec["face_id"], float(sim), rec["bbox"])
+                for rec, sim in zip(records, sims.tolist())
+                if sim >= min_sim
+            ]
+            if match_rows:
+                await asyncio.to_thread(db.upsert_person_matches, match_rows)
+
+        updated = await asyncio.to_thread(db.get_person, person_id, settings.default_threshold)
+        return updated or person
+
+    @app.post("/api/people/group")
+    async def create_group_person(req: PersonGroupCreateRequest) -> dict:
+        clean_name = req.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="Group name is required.")
+        member_ids = list(dict.fromkeys(int(mid) for mid in req.member_ids))
+        if len(member_ids) < 2:
+            raise HTTPException(
+                status_code=400, detail="Select at least 2 saved people for a group."
+            )
+        for mid in member_ids:
+            if not await asyncio.to_thread(db.get_person, mid, settings.default_threshold):
+                raise HTTPException(status_code=404, detail=f"Person {mid} not found.")
+
+        person = await asyncio.to_thread(db.create_group_person, clean_name, member_ids)
+        group_id = person["id"]
+        avatar_file = resolved_people_dir / f"{group_id}.jpg"
+        member_avatars = [resolved_people_dir / f"{mid}.jpg" for mid in member_ids]
+        await asyncio.to_thread(save_group_avatar, member_avatars, avatar_file)
+        if avatar_file.exists():
+            await asyncio.to_thread(db.update_person_avatar, group_id, str(avatar_file))
+
+        updated = await asyncio.to_thread(db.get_person, group_id, settings.default_threshold)
+        return updated or person
+
+    @app.get("/api/people/{person_id}")
+    def get_person_timeline(
+        person_id: int,
+        threshold: float = settings.default_threshold,
+        order: str = "desc",
+    ) -> dict:
+        person = db.get_person(person_id, min_similarity=threshold)
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        normalized_order = "asc" if order.lower() == "asc" else "desc"
+        matches = db.get_person_timeline(
+            person_id, min_similarity=threshold, order=normalized_order
+        )
+        return {
+            "person": person,
+            "threshold": threshold,
+            "order": normalized_order,
+            "matches": matches,
+        }
+
+    async def _recompute_single_person(pid: int) -> None:
+        emb_data = await asyncio.to_thread(db.get_person_embedding_data, pid)
+        if not emb_data:
+            return
+        avatar_path, target_emb = emb_data
+        avatar_file = resolved_people_dir / f"{pid}.jpg"
+        src_avatar = Path(avatar_path) if avatar_path else avatar_file
+        if src_avatar.exists():
+            try:
+                pil_img = await asyncio.to_thread(load_pil_image, src_avatar)
+                # Pad tight 320x320 face avatars so SCRFD has enough context around the face
+                padded = ImageOps.expand(
+                    pil_img,
+                    border=max(pil_img.size) // 2,
+                    fill=(128, 128, 128),
+                )
+                bgr = await asyncio.to_thread(pil_to_bgr, padded)
+                detected = await asyncio.to_thread(face_engine.extract_faces, bgr)
+                if detected:
+                    target_emb = detected[0].embedding
+                    await asyncio.to_thread(db.update_person_embedding, pid, target_emb)
+            except Exception:
+                pass
+
+        await asyncio.to_thread(db.clear_person_matches, pid)
+        records, matrix = await asyncio.to_thread(db.load_all_face_records)
+        if records:
+            sims = face_engine.cosine_similarities(target_emb, matrix)
+            min_sim = float(settings.precompute_min_threshold)
+            match_rows = [
+                (pid, rec["photo_id"], rec["face_id"], float(sim), rec["bbox"])
+                for rec, sim in zip(records, sims.tolist())
+                if sim >= min_sim
+            ]
+            if match_rows:
+                await asyncio.to_thread(db.upsert_person_matches, match_rows)
+
+    @app.post("/api/people/{person_id}/recompute")
+    async def recompute_person_matches(
+        person_id: int,
+        threshold: float = settings.default_threshold,
+        order: str = "desc",
+    ) -> dict:
+        existing = await asyncio.to_thread(db.get_person, person_id, threshold)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Person not found.")
+
+        member_ids = await asyncio.to_thread(db.get_group_member_ids, person_id)
+        if member_ids:
+            for mid in member_ids:
+                await _recompute_single_person(mid)
+        else:
+            await _recompute_single_person(person_id)
+
+        normalized_order = "asc" if order.lower() == "asc" else "desc"
+        person = await asyncio.to_thread(db.get_person, person_id, threshold)
+        matches = await asyncio.to_thread(
+            db.get_person_timeline, person_id, threshold, normalized_order
+        )
+        return {
+            "person": person,
+            "threshold": threshold,
+            "order": normalized_order,
+            "matches": matches,
+        }
+
+    @app.patch("/api/people/{person_id}")
+    def update_person(person_id: int, req: PersonUpdateRequest) -> dict:
+        clean_name: str | None = None
+        if req.name is not None:
+            clean_name = req.name.strip()
+            if not clean_name:
+                raise HTTPException(status_code=400, detail="Person name cannot be empty.")
+        if clean_name is None and req.is_pinned is None:
+            raise HTTPException(status_code=400, detail="No fields provided to update.")
+        updated = db.update_person(
+            person_id, name=clean_name, is_pinned=req.is_pinned
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        return updated
+
+    @app.delete("/api/people/{person_id}")
+    def delete_person(person_id: int) -> dict:
+        deleted = db.delete_person(person_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        avatar_file = resolved_people_dir / f"{person_id}.jpg"
+        if avatar_file.exists():
+            avatar_file.unlink(missing_ok=True)
+        return {"status": "deleted", "id": person_id}
+
+    @app.get("/api/people/{person_id}/avatar")
+    def get_person_avatar(person_id: int):
+        avatar_file = resolved_people_dir / f"{person_id}.jpg"
+        if not avatar_file.exists():
+            raise HTTPException(status_code=404, detail="Avatar not found.")
+        return FileResponse(avatar_file, media_type="image/jpeg")
+
+    return app
+
+
+app = create_app()

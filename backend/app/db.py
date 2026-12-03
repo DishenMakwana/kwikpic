@@ -1,0 +1,1351 @@
+import json
+import re
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Iterator
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import numpy as np
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+
+def _sanitize_conninfo(database_url: str) -> tuple[str, str | None]:
+    """Remove non-libpq `schema` query parameter and return (clean_url, schema_in_url)."""
+    parsed = urlparse(database_url)
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    schema_in_url: str | None = None
+    filtered: list[tuple[str, str]] = []
+    for k, v in query_pairs:
+        if k == "schema":
+            schema_in_url = v
+        else:
+            filtered.append((k, v))
+    clean_url = urlunparse(parsed._replace(query=urlencode(filtered)))
+    return clean_url, schema_in_url
+
+
+def _validate_schema_name(schema: str) -> str:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", schema):
+        raise ValueError(f"Invalid PostgreSQL schema name: {schema!r}")
+    return schema
+
+
+class Database:
+    """PostgreSQL persistence for indexed photos, synced folders, and face embeddings."""
+
+    def __init__(self, database_url: str, schema: str = "kwikpic") -> None:
+        clean_url, schema_in_url = _sanitize_conninfo(database_url)
+        self.database_url = clean_url
+        self.schema = _validate_schema_name(schema or schema_in_url or "kwikpic")
+        self._init_schema()
+        self.pool = ConnectionPool(
+            conninfo=self.database_url,
+            min_size=1,
+            max_size=10,
+            open=True,
+            kwargs={
+                "row_factory": dict_row,
+                "options": f"-c search_path={self.schema},public",
+            },
+        )
+        self._cache_lock = threading.Lock()
+        self._records_cache: list[dict] | None = None
+        self._matrix_cache: np.ndarray | None = None
+
+    def invalidate_face_cache(self) -> None:
+        with self._cache_lock:
+            self._records_cache = None
+            self._matrix_cache = None
+
+    def close(self) -> None:
+        self.invalidate_face_cache()
+        self.pool.close()
+
+    @contextmanager
+    def _connect(self) -> Iterator[psycopg.Connection]:
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                yield conn
+
+    def _init_schema(self) -> None:
+        with psycopg.connect(self.database_url, row_factory=dict_row) as conn:
+            with conn.transaction():
+                conn.execute(
+                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
+                        sql.Identifier(self.schema)
+                    )
+                )
+                conn.execute(
+                    sql.SQL("SET LOCAL search_path TO {}, public").format(
+                        sql.Identifier(self.schema)
+                    )
+                )
+                # If migrating from legacy float8 date columns, recreate tables cleanly
+                legacy = conn.execute(
+                    """
+                    SELECT data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = %s
+                      AND table_name = 'synced_folders'
+                      AND column_name = 'last_synced_at'
+                    """,
+                    (self.schema,),
+                ).fetchone()
+                if legacy and legacy["data_type"] != "timestamp with time zone":
+                    conn.execute("DROP TABLE IF EXISTS faces, photos, synced_folders CASCADE")
+
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS synced_folders (
+                        id SERIAL PRIMARY KEY,
+                        folder_path TEXT NOT NULL UNIQUE,
+                        display_name TEXT,
+                        photo_count INTEGER NOT NULL DEFAULT 0,
+                        face_count INTEGER NOT NULL DEFAULT 0,
+                        last_synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    ALTER TABLE synced_folders
+                    ADD COLUMN IF NOT EXISTS display_name TEXT,
+                    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS photos (
+                        id SERIAL PRIMARY KEY,
+                        folder_id INTEGER REFERENCES synced_folders(id) ON DELETE CASCADE,
+                        path TEXT NOT NULL UNIQUE,
+                        filename TEXT NOT NULL,
+                        width INTEGER NOT NULL,
+                        height INTEGER NOT NULL,
+                        mtime DOUBLE PRECISION NOT NULL,
+                        taken_at TIMESTAMPTZ,
+                        file_size BIGINT NOT NULL DEFAULT 0,
+                        camera_make TEXT,
+                        camera_model TEXT,
+                        format TEXT,
+                        lens_make TEXT,
+                        lens_model TEXT,
+                        focal_length DOUBLE PRECISION,
+                        focal_length_35mm INTEGER,
+                        f_number DOUBLE PRECISION,
+                        exposure_time TEXT,
+                        iso INTEGER,
+                        flash TEXT,
+                        white_balance TEXT,
+                        gps_latitude DOUBLE PRECISION,
+                        gps_longitude DOUBLE PRECISION,
+                        gps_altitude DOUBLE PRECISION,
+                        offset_time TEXT,
+                        software TEXT,
+                        artist TEXT,
+                        copyright TEXT,
+                        description TEXT,
+                        color_space TEXT,
+                        dpi_x DOUBLE PRECISION,
+                        dpi_y DOUBLE PRECISION,
+                        orientation INTEGER,
+                        face_count INTEGER NOT NULL DEFAULT 0,
+                        indexed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    ALTER TABLE photos
+                    ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES synced_folders(id) ON DELETE CASCADE,
+                    ADD COLUMN IF NOT EXISTS taken_at TIMESTAMPTZ,
+                    ADD COLUMN IF NOT EXISTS file_size BIGINT NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS camera_make TEXT,
+                    ADD COLUMN IF NOT EXISTS camera_model TEXT,
+                    ADD COLUMN IF NOT EXISTS format TEXT,
+                    ADD COLUMN IF NOT EXISTS lens_make TEXT,
+                    ADD COLUMN IF NOT EXISTS lens_model TEXT,
+                    ADD COLUMN IF NOT EXISTS focal_length DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS focal_length_35mm INTEGER,
+                    ADD COLUMN IF NOT EXISTS f_number DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS exposure_time TEXT,
+                    ADD COLUMN IF NOT EXISTS iso INTEGER,
+                    ADD COLUMN IF NOT EXISTS flash TEXT,
+                    ADD COLUMN IF NOT EXISTS white_balance TEXT,
+                    ADD COLUMN IF NOT EXISTS gps_latitude DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS gps_longitude DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS gps_altitude DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS offset_time TEXT,
+                    ADD COLUMN IF NOT EXISTS software TEXT,
+                    ADD COLUMN IF NOT EXISTS artist TEXT,
+                    ADD COLUMN IF NOT EXISTS copyright TEXT,
+                    ADD COLUMN IF NOT EXISTS description TEXT,
+                    ADD COLUMN IF NOT EXISTS color_space TEXT,
+                    ADD COLUMN IF NOT EXISTS dpi_x DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS dpi_y DOUBLE PRECISION,
+                    ADD COLUMN IF NOT EXISTS orientation INTEGER,
+                    ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS faces (
+                        id SERIAL PRIMARY KEY,
+                        photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+                        bbox_json TEXT NOT NULL,
+                        det_score DOUBLE PRECISION NOT NULL,
+                        embedding BYTEA NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_faces_photo_id ON faces(photo_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_photos_path ON photos(path)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_photos_folder_id ON photos(folder_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_photos_taken_at ON photos(taken_at DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_synced_folders_last_synced ON synced_folders(last_synced_at DESC)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS people (
+                        id SERIAL PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        avatar_path TEXT,
+                        is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+                        embedding BYTEA NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "ALTER TABLE people ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS person_photo_matches (
+                        person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                        photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+                        face_id INTEGER NOT NULL REFERENCES faces(id) ON DELETE CASCADE,
+                        similarity DOUBLE PRECISION NOT NULL,
+                        bbox_json TEXT NOT NULL,
+                        PRIMARY KEY (person_id, face_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    "DROP INDEX IF EXISTS idx_ppm_person_sim"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ppm_person_sim_photo ON person_photo_matches(person_id, similarity DESC, photo_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ppm_photo_id ON person_photo_matches(photo_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ppm_face_id ON person_photo_matches(face_id)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS person_members (
+                        group_person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                        member_person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                        PRIMARY KEY (group_person_id, member_person_id)
+                    )
+                    """
+                )
+                conn.execute("DROP TABLE IF EXISTS settings")
+
+    @staticmethod
+    def _to_iso(dt: datetime | None) -> str | None:
+        return dt.isoformat() if isinstance(dt, datetime) else None
+
+    def get_or_create_synced_folder(
+        self, folder_path: str, now: datetime | None = None
+    ) -> int:
+        ts = now or datetime.now(timezone.utc)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO synced_folders (folder_path, last_synced_at, created_at, updated_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (folder_path) DO UPDATE SET
+                    last_synced_at = excluded.last_synced_at,
+                    updated_at = excluded.updated_at
+                RETURNING id
+                """,
+                (folder_path, ts, ts, ts),
+            ).fetchone()
+            return int(row["id"])
+
+    def update_synced_folder_counts(
+        self, folder_id: int, now: datetime | None = None
+    ) -> None:
+        ts = now or datetime.now(timezone.utc)
+        with self._connect() as conn:
+            counts = conn.execute(
+                """
+                SELECT
+                    COUNT(*)::INTEGER AS photo_count,
+                    COALESCE(SUM(face_count), 0)::INTEGER AS face_count
+                FROM photos
+                WHERE folder_id = %s
+                """,
+                (folder_id,),
+            ).fetchone()
+            conn.execute(
+                """
+                UPDATE synced_folders
+                SET photo_count = %s, face_count = %s, last_synced_at = %s, updated_at = %s
+                WHERE id = %s
+                """,
+                (int(counts["photo_count"]), int(counts["face_count"]), ts, ts, folder_id),
+            )
+
+    def get_synced_folders(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, folder_path, display_name, photo_count, face_count, last_synced_at, created_at, updated_at
+                FROM synced_folders
+                ORDER BY last_synced_at DESC
+                """
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["last_synced_at"] = self._to_iso(d["last_synced_at"])
+                d["created_at"] = self._to_iso(d["created_at"])
+                d["updated_at"] = self._to_iso(d["updated_at"])
+                result.append(d)
+            return result
+
+    def rename_synced_folder(self, folder_id: int, display_name: str) -> dict | None:
+        cleaned = display_name.strip()
+        if not cleaned:
+            raise ValueError("Folder name cannot be empty.")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE synced_folders
+                SET display_name = %s, updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, folder_path, display_name, photo_count, face_count, last_synced_at, created_at, updated_at
+                """,
+                (cleaned, folder_id),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["last_synced_at"] = self._to_iso(d["last_synced_at"])
+            d["created_at"] = self._to_iso(d["created_at"])
+            d["updated_at"] = self._to_iso(d["updated_at"])
+            return d
+
+    def delete_synced_folder(self, folder_id: int) -> list[int] | None:
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT id FROM synced_folders WHERE id = %s", (folder_id,)
+            ).fetchone()
+            if not exists:
+                return None
+            photo_rows = conn.execute(
+                "SELECT id FROM photos WHERE folder_id = %s", (folder_id,)
+            ).fetchall()
+            photo_ids = [int(r["id"]) for r in photo_rows]
+            conn.execute("DELETE FROM synced_folders WHERE id = %s", (folder_id,))
+        self.invalidate_face_cache()
+        return photo_ids
+
+    def get_all_photo_mtimes(self) -> dict[str, tuple[int, float]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, path, mtime FROM photos").fetchall()
+            return {str(r["path"]): (int(r["id"]), float(r["mtime"])) for r in rows}
+
+    def upsert_photo_faces(
+        self,
+        path: str,
+        filename: str,
+        width: int,
+        height: int,
+        mtime: float,
+        indexed_at: float,
+        faces: list[tuple[list[float], float, np.ndarray]],
+        folder_id: int | None = None,
+        taken_at: float | None = None,
+        file_size: int = 0,
+        camera_make: str | None = None,
+        camera_model: str | None = None,
+        photo_format: str | None = None,
+    ) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO photos (
+                    folder_id, path, filename, width, height, mtime,
+                    taken_at, file_size, camera_make, camera_model, format,
+                    face_count, indexed_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (path) DO UPDATE SET
+                    folder_id = COALESCE(excluded.folder_id, photos.folder_id),
+                    filename = excluded.filename,
+                    width = excluded.width,
+                    height = excluded.height,
+                    mtime = excluded.mtime,
+                    taken_at = excluded.taken_at,
+                    file_size = excluded.file_size,
+                    camera_make = excluded.camera_make,
+                    camera_model = excluded.camera_model,
+                    format = excluded.format,
+                    face_count = excluded.face_count,
+                    indexed_at = excluded.indexed_at
+                RETURNING id
+                """,
+                (
+                    folder_id,
+                    path,
+                    filename,
+                    width,
+                    height,
+                    mtime,
+                    taken_at if taken_at is not None else mtime,
+                    file_size,
+                    camera_make,
+                    camera_model,
+                    photo_format,
+                    len(faces),
+                    indexed_at,
+                ),
+            ).fetchone()
+            photo_id = int(row["id"])
+            conn.execute("DELETE FROM faces WHERE photo_id = %s", (photo_id,))
+
+            for bbox, det_score, embedding in faces:
+                vec = np.asarray(embedding, dtype=np.float32)
+                conn.execute(
+                    """
+                    INSERT INTO faces (photo_id, bbox_json, det_score, embedding)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (photo_id, json.dumps(bbox), float(det_score), vec.tobytes()),
+                )
+        self.invalidate_face_cache()
+        return photo_id
+
+    def batch_upsert_photo_faces(
+        self,
+        items: list[dict],
+        folder_id: int | None = None,
+    ) -> list[int]:
+        """Upsert a batch of photos and their face embeddings in a single transaction."""
+        if not items:
+            return []
+        photo_ids: list[int] = []
+        with self._connect() as conn:
+            for item in items:
+                faces = item["faces"]
+                row = conn.execute(
+                    """
+                    INSERT INTO photos (
+                        folder_id, path, filename, width, height, mtime,
+                        taken_at, file_size, camera_make, camera_model, format,
+                        lens_make, lens_model, focal_length, focal_length_35mm,
+                        f_number, exposure_time, iso, flash, white_balance,
+                        gps_latitude, gps_longitude, gps_altitude,
+                        offset_time, software, artist, copyright, description,
+                        color_space, dpi_x, dpi_y, orientation,
+                        face_count, indexed_at, created_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s
+                    )
+                    ON CONFLICT (path) DO UPDATE SET
+                        folder_id = COALESCE(excluded.folder_id, photos.folder_id),
+                        filename = excluded.filename,
+                        width = excluded.width,
+                        height = excluded.height,
+                        mtime = excluded.mtime,
+                        taken_at = excluded.taken_at,
+                        file_size = excluded.file_size,
+                        camera_make = excluded.camera_make,
+                        camera_model = excluded.camera_model,
+                        format = excluded.format,
+                        lens_make = excluded.lens_make,
+                        lens_model = excluded.lens_model,
+                        focal_length = excluded.focal_length,
+                        focal_length_35mm = excluded.focal_length_35mm,
+                        f_number = excluded.f_number,
+                        exposure_time = excluded.exposure_time,
+                        iso = excluded.iso,
+                        flash = excluded.flash,
+                        white_balance = excluded.white_balance,
+                        gps_latitude = excluded.gps_latitude,
+                        gps_longitude = excluded.gps_longitude,
+                        gps_altitude = excluded.gps_altitude,
+                        offset_time = excluded.offset_time,
+                        software = excluded.software,
+                        artist = excluded.artist,
+                        copyright = excluded.copyright,
+                        description = excluded.description,
+                        color_space = excluded.color_space,
+                        dpi_x = excluded.dpi_x,
+                        dpi_y = excluded.dpi_y,
+                        orientation = excluded.orientation,
+                        face_count = excluded.face_count,
+                        indexed_at = excluded.indexed_at,
+                        updated_at = excluded.updated_at
+                    RETURNING id
+                    """,
+                    (
+                        folder_id,
+                        item["path"],
+                        item["filename"],
+                        item["width"],
+                        item["height"],
+                        item["mtime"],
+                        item["taken_at"],
+                        item["file_size"],
+                        item.get("camera_make"),
+                        item.get("camera_model"),
+                        item.get("format") or item.get("photo_format"),
+                        item.get("lens_make"),
+                        item.get("lens_model"),
+                        item.get("focal_length"),
+                        item.get("focal_length_35mm"),
+                        item.get("f_number"),
+                        item.get("exposure_time"),
+                        item.get("iso"),
+                        item.get("flash"),
+                        item.get("white_balance"),
+                        item.get("gps_latitude"),
+                        item.get("gps_longitude"),
+                        item.get("gps_altitude"),
+                        item.get("offset_time"),
+                        item.get("software"),
+                        item.get("artist"),
+                        item.get("copyright"),
+                        item.get("description"),
+                        item.get("color_space"),
+                        item.get("dpi_x"),
+                        item.get("dpi_y"),
+                        item.get("orientation"),
+                        len(faces),
+                        item["indexed_at"],
+                        item["indexed_at"],
+                        item["indexed_at"],
+                    ),
+                ).fetchone()
+                photo_id = int(row["id"])
+                photo_ids.append(photo_id)
+                conn.execute("DELETE FROM faces WHERE photo_id = %s", (photo_id,))
+                if faces:
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            INSERT INTO faces (photo_id, bbox_json, det_score, embedding)
+                            VALUES (%s, %s, %s, %s)
+                            """,
+                            [
+                                (
+                                    photo_id,
+                                    json.dumps(bbox),
+                                    float(det_score),
+                                    np.asarray(embedding, dtype=np.float32).tobytes(),
+                                )
+                                for bbox, det_score, embedding in faces
+                            ],
+                        )
+        self.invalidate_face_cache()
+        return photo_ids
+
+    def delete_photos_by_ids(self, photo_ids: list[int]) -> None:
+        if not photo_ids:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM photos WHERE id = ANY(%s)", (photo_ids,))
+        self.invalidate_face_cache()
+
+    def get_photo(self, photo_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, path, filename, width, height, mtime, face_count FROM photos WHERE id = %s",
+                (photo_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_summary_counts(self) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*)::INTEGER FROM photos) AS photo_count,
+                    (SELECT COUNT(*)::INTEGER FROM faces) AS face_count
+                """
+            ).fetchone()
+            return {
+                "photo_count": int(row["photo_count"] or 0),
+                "face_count": int(row["face_count"] or 0),
+            }
+
+    def get_stats(self) -> dict:
+        summary = self.get_summary_counts()
+        synced_folders = self.get_synced_folders()
+        return {
+            **summary,
+            "synced_folders": synced_folders,
+        }
+
+    def load_all_face_records(self) -> tuple[list[dict], np.ndarray]:
+        with self._cache_lock:
+            if self._records_cache is not None and self._matrix_cache is not None:
+                return self._records_cache, self._matrix_cache
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    f.id AS face_id,
+                    f.photo_id,
+                    f.bbox_json,
+                    f.det_score,
+                    f.embedding,
+                    p.path,
+                    p.filename,
+                    p.width,
+                    p.height,
+                    COALESCE(p.taken_at, to_timestamp(p.mtime)) AS taken_at,
+                    p.file_size,
+                    p.camera_make,
+                    p.camera_model,
+                    p.format,
+                    p.lens_make,
+                    p.lens_model,
+                    p.focal_length,
+                    p.focal_length_35mm,
+                    p.f_number,
+                    p.exposure_time,
+                    p.iso,
+                    p.flash,
+                    p.white_balance,
+                    p.gps_latitude,
+                    p.gps_longitude,
+                    p.gps_altitude,
+                    p.offset_time,
+                    p.software,
+                    p.artist,
+                    p.copyright,
+                    p.description,
+                    p.color_space,
+                    p.dpi_x,
+                    p.dpi_y,
+                    p.orientation
+                FROM faces f
+                JOIN photos p ON p.id = f.photo_id
+                ORDER BY COALESCE(p.taken_at, to_timestamp(p.mtime)) DESC, f.id ASC
+                """
+            ).fetchall()
+
+        if not rows:
+            empty_matrix = np.empty((0, 512), dtype=np.float32)
+            with self._cache_lock:
+                self._records_cache = []
+                self._matrix_cache = empty_matrix
+            return [], empty_matrix
+
+        records: list[dict] = []
+        vectors: list[np.ndarray] = []
+        for row in rows:
+            vec = np.frombuffer(bytes(row["embedding"]), dtype=np.float32)
+            vectors.append(vec)
+            records.append(
+                {
+                    "face_id": int(row["face_id"]),
+                    "photo_id": int(row["photo_id"]),
+                    "path": str(row["path"]),
+                    "filename": str(row["filename"]),
+                    "width": int(row["width"]),
+                    "height": int(row["height"]),
+                    "taken_at": self._to_iso(row["taken_at"]),
+                    "file_size": int(row["file_size"] or 0),
+                    "camera_make": row["camera_make"],
+                    "camera_model": row["camera_model"],
+                    "format": row["format"],
+                    "lens_make": row["lens_make"],
+                    "lens_model": row["lens_model"],
+                    "focal_length": row["focal_length"],
+                    "focal_length_35mm": row["focal_length_35mm"],
+                    "f_number": row["f_number"],
+                    "exposure_time": row["exposure_time"],
+                    "iso": row["iso"],
+                    "flash": row["flash"],
+                    "white_balance": row["white_balance"],
+                    "gps_latitude": row["gps_latitude"],
+                    "gps_longitude": row["gps_longitude"],
+                    "gps_altitude": row["gps_altitude"],
+                    "offset_time": row["offset_time"],
+                    "software": row["software"],
+                    "artist": row["artist"],
+                    "copyright": row["copyright"],
+                    "description": row["description"],
+                    "color_space": row["color_space"],
+                    "dpi_x": row["dpi_x"],
+                    "dpi_y": row["dpi_y"],
+                    "orientation": row["orientation"],
+                    "bbox": json.loads(row["bbox_json"]),
+                    "det_score": float(row["det_score"]),
+                }
+            )
+        matrix = np.vstack(vectors)
+        with self._cache_lock:
+            self._records_cache = records
+            self._matrix_cache = matrix
+        return records, matrix
+
+    def create_person(
+        self,
+        name: str,
+        embedding: np.ndarray,
+        avatar_path: str | None = None,
+    ) -> dict:
+        now = datetime.now(timezone.utc)
+        emb_bytes = embedding.astype(np.float32).tobytes()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO people (name, avatar_path, is_pinned, embedding, created_at, updated_at)
+                VALUES (%s, %s, FALSE, %s, %s, %s)
+                RETURNING id, name, avatar_path, is_pinned, created_at, updated_at
+                """,
+                (name.strip(), avatar_path, emb_bytes, now, now),
+            ).fetchone()
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "avatar_path": row["avatar_path"],
+            "is_pinned": bool(row["is_pinned"]),
+            "photo_count": 0,
+            "created_at": self._to_iso(row["created_at"]),
+            "updated_at": self._to_iso(row["updated_at"]),
+        }
+
+    def update_person_avatar(self, person_id: int, avatar_path: str) -> None:
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE people SET avatar_path = %s, updated_at = %s WHERE id = %s",
+                (avatar_path, now, person_id),
+            )
+
+    def get_person_embedding_data(self, person_id: int) -> tuple[str | None, np.ndarray] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT avatar_path, embedding FROM people WHERE id = %s",
+                (person_id,),
+            ).fetchone()
+        if not row:
+            return None
+        vec = np.frombuffer(bytes(row["embedding"]), dtype=np.float32).copy()
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec = vec / norm
+        return row["avatar_path"], vec
+
+    def update_person_embedding(self, person_id: int, embedding: np.ndarray) -> None:
+        now = datetime.now(timezone.utc)
+        emb_bytes = embedding.astype(np.float32).tobytes()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE people SET embedding = %s, updated_at = %s WHERE id = %s",
+                (emb_bytes, now, person_id),
+            )
+
+    def clear_person_matches(self, person_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM person_photo_matches WHERE person_id = %s",
+                (person_id,),
+            )
+
+    def create_group_person(
+        self,
+        name: str,
+        member_ids: list[int],
+        avatar_path: str | None = None,
+    ) -> dict:
+        now = datetime.now(timezone.utc)
+        empty_emb = np.zeros(512, dtype=np.float32).tobytes()
+        clean_members = list(dict.fromkeys(int(mid) for mid in member_ids))
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO people (name, avatar_path, is_pinned, embedding, created_at, updated_at)
+                VALUES (%s, %s, FALSE, %s, %s, %s)
+                RETURNING id
+                """,
+                (name.strip(), avatar_path, empty_emb, now, now),
+            ).fetchone()
+            group_id = int(row["id"])
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO person_members (group_person_id, member_person_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    [(group_id, mid) for mid in clean_members],
+                )
+        return self.get_person(group_id) or {"id": group_id, "name": name.strip()}
+
+    def get_group_member_ids(self, person_id: int) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT member_person_id FROM person_members WHERE group_person_id = %s ORDER BY member_person_id ASC",
+                (person_id,),
+            ).fetchall()
+        return [int(r["member_person_id"]) for r in rows]
+
+    def _count_group_photos(self, member_ids: list[int], min_similarity: float) -> int:
+        if not member_ids:
+            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM (
+                    SELECT photo_id
+                    FROM person_photo_matches
+                    WHERE person_id = ANY(%s) AND similarity >= %s
+                    GROUP BY photo_id
+                    HAVING COUNT(DISTINCT person_id) = %s
+                ) sub
+                """,
+                (member_ids, float(min_similarity), len(member_ids)),
+            ).fetchone()
+        return int(row["cnt"] or 0) if row else 0
+
+    def list_people(self, min_similarity: float = 0.40) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    pe.id,
+                    pe.name,
+                    pe.avatar_path,
+                    pe.is_pinned,
+                    pe.created_at,
+                    pe.updated_at,
+                    COUNT(DISTINCT CASE WHEN m.similarity >= %s THEN m.photo_id END) AS photo_count
+                FROM people pe
+                LEFT JOIN person_photo_matches m ON m.person_id = pe.id
+                GROUP BY pe.id
+                """,
+                (float(min_similarity),),
+            ).fetchall()
+            member_rows = conn.execute(
+                "SELECT group_person_id, member_person_id FROM person_members ORDER BY member_person_id ASC"
+            ).fetchall()
+
+        members_by_group: dict[int, list[int]] = {}
+        for mr in member_rows:
+            members_by_group.setdefault(int(mr["group_person_id"]), []).append(
+                int(mr["member_person_id"])
+            )
+
+        people: list[dict] = []
+        for r in rows:
+            pid = int(r["id"])
+            m_ids = members_by_group.get(pid, [])
+            count = (
+                self._count_group_photos(m_ids, min_similarity)
+                if m_ids
+                else int(r["photo_count"] or 0)
+            )
+            people.append(
+                {
+                    "id": pid,
+                    "name": str(r["name"]),
+                    "avatar_path": r["avatar_path"],
+                    "is_pinned": bool(r["is_pinned"]),
+                    "member_ids": m_ids,
+                    "photo_count": count,
+                    "created_at": self._to_iso(r["created_at"]),
+                    "updated_at": self._to_iso(r["updated_at"]),
+                }
+            )
+
+        people.sort(
+            key=lambda p: (
+                not p["is_pinned"],
+                -p["photo_count"],
+                p["name"].lower(),
+            )
+        )
+        return people
+
+    def get_person(self, person_id: int, min_similarity: float = 0.40) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    pe.id,
+                    pe.name,
+                    pe.avatar_path,
+                    pe.is_pinned,
+                    pe.created_at,
+                    pe.updated_at,
+                    COUNT(DISTINCT CASE WHEN m.similarity >= %s THEN m.photo_id END) AS photo_count
+                FROM people pe
+                LEFT JOIN person_photo_matches m ON m.person_id = pe.id
+                WHERE pe.id = %s
+                GROUP BY pe.id
+                """,
+                (float(min_similarity), person_id),
+            ).fetchone()
+        if not row:
+            return None
+        m_ids = self.get_group_member_ids(person_id)
+        count = (
+            self._count_group_photos(m_ids, min_similarity)
+            if m_ids
+            else int(row["photo_count"] or 0)
+        )
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "avatar_path": row["avatar_path"],
+            "is_pinned": bool(row["is_pinned"]),
+            "member_ids": m_ids,
+            "photo_count": count,
+            "created_at": self._to_iso(row["created_at"]),
+            "updated_at": self._to_iso(row["updated_at"]),
+        }
+
+    def update_person(
+        self,
+        person_id: int,
+        name: str | None = None,
+        is_pinned: bool | None = None,
+    ) -> dict | None:
+        updates: list[str] = []
+        params: list = []
+        if name is not None:
+            updates.append("name = %s")
+            params.append(name.strip())
+        if is_pinned is not None:
+            updates.append("is_pinned = %s")
+            params.append(bool(is_pinned))
+        if not updates:
+            return self.get_person(person_id)
+        now = datetime.now(timezone.utc)
+        updates.append("updated_at = %s")
+        params.append(now)
+        params.append(person_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE people
+                SET {", ".join(updates)}
+                WHERE id = %s
+                RETURNING id
+                """,
+                params,
+            ).fetchone()
+        if not row:
+            return None
+        return self.get_person(person_id)
+
+    def delete_person(self, person_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "DELETE FROM people WHERE id = %s RETURNING id, avatar_path",
+                (person_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {"id": int(row["id"]), "avatar_path": row["avatar_path"]}
+
+    def load_people_embeddings(self) -> list[tuple[int, str, str | None, np.ndarray]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name, avatar_path, embedding
+                FROM people
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM person_members pm WHERE pm.group_person_id = people.id
+                )
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        result: list[tuple[int, str, str | None, np.ndarray]] = []
+        for r in rows:
+            vec = np.frombuffer(bytes(r["embedding"]), dtype=np.float32).copy()
+            norm = float(np.linalg.norm(vec))
+            if norm > 0:
+                vec = vec / norm
+            result.append((int(r["id"]), str(r["name"]), r["avatar_path"], vec))
+        return result
+
+    def find_matching_saved_person(
+        self,
+        query_embedding: np.ndarray,
+        identity_threshold: float = 0.70,
+    ) -> dict | None:
+        people = self.load_people_embeddings()
+        if not people:
+            return None
+        q = query_embedding.astype(np.float32)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm > 0:
+            q = q / q_norm
+        best: dict | None = None
+        best_sim = -1.0
+        for pid, name, avatar_path, vec in people:
+            sim = float(np.dot(vec, q))
+            if sim >= identity_threshold and sim > best_sim:
+                best_sim = sim
+                best = {
+                    "id": pid,
+                    "name": name,
+                    "avatar_path": avatar_path,
+                    "similarity": round(sim, 4),
+                }
+        return best
+
+    def upsert_person_matches(self, rows: list[tuple[int, int, int, float, list[int]]]) -> int:
+        """Bulk upsert (person_id, photo_id, face_id, similarity, bbox) rows."""
+        if not rows:
+            return 0
+        params = [
+            (int(pid), int(photo_id), int(face_id), float(sim), json.dumps(bbox))
+            for pid, photo_id, face_id, sim, bbox in rows
+        ]
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO person_photo_matches (person_id, photo_id, face_id, similarity, bbox_json)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (person_id, face_id) DO UPDATE SET
+                        similarity = EXCLUDED.similarity,
+                        bbox_json = EXCLUDED.bbox_json
+                    """,
+                    params,
+                )
+        return len(params)
+
+    def get_person_timeline(
+        self,
+        person_id: int,
+        min_similarity: float = 0.40,
+        order: str = "desc",
+    ) -> list[dict]:
+        """Return precomputed matching photos for a person (or group of members) sorted by taken_at."""
+        order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
+        member_ids = self.get_group_member_ids(person_id)
+        with self._connect() as conn:
+            if member_ids:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        m.photo_id,
+                        m.face_id,
+                        m.similarity,
+                        m.bbox_json,
+                        p.path,
+                        p.filename,
+                        p.width,
+                        p.height,
+                        p.taken_at,
+                        p.file_size,
+                        p.camera_make,
+                        p.camera_model,
+                        p.format,
+                        p.lens_make,
+                        p.lens_model,
+                        p.focal_length,
+                        p.focal_length_35mm,
+                        p.f_number,
+                        p.exposure_time,
+                        p.iso,
+                        p.flash,
+                        p.white_balance,
+                        p.gps_latitude,
+                        p.gps_longitude,
+                        p.gps_altitude,
+                        p.offset_time,
+                        p.software,
+                        p.artist,
+                        p.copyright,
+                        p.description,
+                        p.color_space,
+                        p.dpi_x,
+                        p.dpi_y,
+                        p.orientation
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = ANY(%s)
+                      AND m.similarity >= %s
+                      AND m.photo_id IN (
+                          SELECT photo_id
+                          FROM person_photo_matches
+                          WHERE person_id = ANY(%s) AND similarity >= %s
+                          GROUP BY photo_id
+                          HAVING COUNT(DISTINCT person_id) = %s
+                      )
+                    ORDER BY p.taken_at {order_dir} NULLS LAST, p.id {order_dir}, m.similarity DESC
+                    """,
+                    (
+                        member_ids,
+                        float(min_similarity),
+                        member_ids,
+                        float(min_similarity),
+                        len(member_ids),
+                    ),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        m.photo_id,
+                        m.face_id,
+                        m.similarity,
+                        m.bbox_json,
+                        p.path,
+                        p.filename,
+                        p.width,
+                        p.height,
+                        p.taken_at,
+                        p.file_size,
+                        p.camera_make,
+                        p.camera_model,
+                        p.format,
+                        p.lens_make,
+                        p.lens_model,
+                        p.focal_length,
+                        p.focal_length_35mm,
+                        p.f_number,
+                        p.exposure_time,
+                        p.iso,
+                        p.flash,
+                        p.white_balance,
+                        p.gps_latitude,
+                        p.gps_longitude,
+                        p.gps_altitude,
+                        p.offset_time,
+                        p.software,
+                        p.artist,
+                        p.copyright,
+                        p.description,
+                        p.color_space,
+                        p.dpi_x,
+                        p.dpi_y,
+                        p.orientation
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = %s AND m.similarity >= %s
+                    ORDER BY p.taken_at {order_dir} NULLS LAST, p.id {order_dir}, m.similarity DESC
+                    """,
+                    (person_id, float(min_similarity)),
+                ).fetchall()
+
+        grouped: dict[int, dict] = {}
+        ordered_ids: list[int] = []
+        for r in rows:
+            pid = int(r["photo_id"])
+            bbox = json.loads(r["bbox_json"])
+            sim = round(float(r["similarity"]), 4)
+            if pid not in grouped:
+                ordered_ids.append(pid)
+                grouped[pid] = {
+                    "photo_id": pid,
+                    "path": str(r["path"]),
+                    "filename": str(r["filename"]),
+                    "width": int(r["width"]),
+                    "height": int(r["height"]),
+                    "taken_at": self._to_iso(r["taken_at"]),
+                    "file_size": int(r["file_size"] or 0),
+                    "camera_make": r["camera_make"],
+                    "camera_model": r["camera_model"],
+                    "format": r["format"],
+                    "lens_make": r["lens_make"],
+                    "lens_model": r["lens_model"],
+                    "focal_length": r["focal_length"],
+                    "focal_length_35mm": r["focal_length_35mm"],
+                    "f_number": r["f_number"],
+                    "exposure_time": r["exposure_time"],
+                    "iso": r["iso"],
+                    "flash": r["flash"],
+                    "white_balance": r["white_balance"],
+                    "gps_latitude": r["gps_latitude"],
+                    "gps_longitude": r["gps_longitude"],
+                    "gps_altitude": r["gps_altitude"],
+                    "offset_time": r["offset_time"],
+                    "software": r["software"],
+                    "artist": r["artist"],
+                    "copyright": r["copyright"],
+                    "description": r["description"],
+                    "color_space": r["color_space"],
+                    "dpi_x": r["dpi_x"],
+                    "dpi_y": r["dpi_y"],
+                    "orientation": r["orientation"],
+                    "bbox": bbox,
+                    "bboxes": [bbox],
+                    "matched_faces": [{"bbox": bbox, "similarity": sim}],
+                    "similarity": sim,
+                    "_face_ids": [int(r["face_id"])],
+                }
+            else:
+                entry = grouped[pid]
+                fid = int(r["face_id"])
+                if fid not in entry["_face_ids"]:
+                    entry["_face_ids"].append(fid)
+                    entry["bboxes"].append(bbox)
+                    entry["matched_faces"].append({"bbox": bbox, "similarity": sim})
+                if sim > entry["similarity"]:
+                    entry["similarity"] = sim
+                    entry["bbox"] = bbox
+
+        for pid in ordered_ids:
+            grouped[pid].pop("_face_ids", None)
+        return [grouped[pid] for pid in ordered_ids]
+
+    def get_person_face_hits(
+        self,
+        person_id: int,
+        min_similarity: float = 0.40,
+    ) -> list[dict]:
+        """Return raw precomputed face-level hits for hybrid multi-face search."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    m.photo_id,
+                    m.face_id,
+                    m.similarity,
+                    m.bbox_json,
+                    p.path,
+                    p.filename,
+                    p.width,
+                    p.height,
+                    p.taken_at,
+                    p.file_size,
+                    p.camera_make,
+                    p.camera_model,
+                    p.format,
+                    p.lens_make,
+                    p.lens_model,
+                    p.focal_length,
+                    p.focal_length_35mm,
+                    p.f_number,
+                    p.exposure_time,
+                    p.iso,
+                    p.flash,
+                    p.white_balance,
+                    p.gps_latitude,
+                    p.gps_longitude,
+                    p.gps_altitude,
+                    p.offset_time,
+                    p.software,
+                    p.artist,
+                    p.copyright,
+                    p.description,
+                    p.color_space,
+                    p.dpi_x,
+                    p.dpi_y,
+                    p.orientation
+                FROM person_photo_matches m
+                JOIN photos p ON p.id = m.photo_id
+                WHERE m.person_id = %s AND m.similarity >= %s
+                """,
+                (person_id, float(min_similarity)),
+            ).fetchall()
+        return [
+            {
+                "face_id": int(r["face_id"]),
+                "photo_id": int(r["photo_id"]),
+                "similarity": float(r["similarity"]),
+                "bbox": json.loads(r["bbox_json"]),
+                "path": str(r["path"]),
+                "filename": str(r["filename"]),
+                "width": int(r["width"]),
+                "height": int(r["height"]),
+                "taken_at": self._to_iso(r["taken_at"]),
+                "file_size": int(r["file_size"] or 0),
+                "camera_make": r["camera_make"],
+                "camera_model": r["camera_model"],
+                "format": r["format"],
+                "lens_make": r["lens_make"],
+                "lens_model": r["lens_model"],
+                "focal_length": r["focal_length"],
+                "focal_length_35mm": r["focal_length_35mm"],
+                "f_number": r["f_number"],
+                "exposure_time": r["exposure_time"],
+                "iso": r["iso"],
+                "flash": r["flash"],
+                "white_balance": r["white_balance"],
+                "gps_latitude": r["gps_latitude"],
+                "gps_longitude": r["gps_longitude"],
+                "gps_altitude": r["gps_altitude"],
+                "offset_time": r["offset_time"],
+                "software": r["software"],
+                "artist": r["artist"],
+                "copyright": r["copyright"],
+                "description": r["description"],
+                "color_space": r["color_space"],
+                "dpi_x": r["dpi_x"],
+                "dpi_y": r["dpi_y"],
+                "orientation": r["orientation"],
+            }
+            for r in rows
+        ]
+
+    def get_faces_for_photo_ids(self, photo_ids: list[int]) -> list[dict]:
+        """Load face rows (face_id, photo_id, bbox, embedding) for specific photo_ids."""
+        if not photo_ids:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id AS face_id, photo_id, bbox_json, embedding
+                FROM faces
+                WHERE photo_id = ANY(%s)
+                """,
+                (photo_ids,),
+            ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            vec = np.frombuffer(bytes(r["embedding"]), dtype=np.float32).copy()
+            out.append(
+                {
+                    "face_id": int(r["face_id"]),
+                    "photo_id": int(r["photo_id"]),
+                    "bbox": json.loads(r["bbox_json"]),
+                    "embedding": vec,
+                }
+            )
+        return out

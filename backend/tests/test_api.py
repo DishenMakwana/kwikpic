@@ -1,0 +1,700 @@
+import io
+import os
+import time
+import uuid
+from pathlib import Path
+
+import numpy as np
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.config import settings
+from app.db import _sanitize_conninfo
+from app.main import create_app
+from app.services.face_engine import DetectedFace, FaceEngine
+
+
+class MockFaceEngine(FaceEngine):
+    """Deterministic face engine keyed by dominant image RGB color for fast offline tests."""
+
+    def __init__(self) -> None:
+        self.model_name = "mock-buffalo_l"
+        self.det_size = (640, 640)
+        self.providers = ["CPUExecutionProvider"]
+        self._app = object()
+
+    def load(self) -> None:
+        return None
+
+    def extract_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
+        mean_bgr = image_bgr.mean(axis=(0, 1))
+        vec = np.zeros(512, dtype=np.float32)
+        if mean_bgr[2] > 180 and mean_bgr[0] < 80:  # Red-ish -> Person A
+            vec[0] = 1.0
+        elif mean_bgr[0] > 180 and mean_bgr[2] < 80:  # Blue-ish -> Person B
+            vec[1] = 1.0
+        else:
+            vec[2] = 1.0
+        return [DetectedFace(bbox=[10.0, 10.0, 90.0, 90.0], det_score=0.99, embedding=vec)]
+
+
+@pytest.fixture
+def test_schema() -> str:
+    schema = f"kwikpic_test_{uuid.uuid4().hex[:8]}"
+    yield schema
+    clean_url, _ = _sanitize_conninfo(settings.database_url)
+    with psycopg.connect(clean_url, autocommit=True) as conn:
+        conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def _make_png(path: Path, color: tuple[int, int, int]) -> None:
+    img = Image.new("RGB", (120, 120), color=color)
+    img.save(path, format="PNG")
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 120), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_health_and_stats(tmp_path: Path, test_schema: str) -> None:
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        res = client.get("/api/health")
+        assert res.status_code == 200
+        assert res.json()["status"] == "ok"
+
+        stats = client.get("/api/stats")
+        assert stats.status_code == 200
+        assert stats.json()["photo_count"] == 0
+
+
+def test_index_invalid_folder(tmp_path: Path, test_schema: str) -> None:
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        res = client.post("/api/index", json={"folder_path": str(tmp_path / "does-not-exist")})
+        assert res.status_code == 400
+
+
+def test_index_and_search_flow(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    older_path = photos_dir / "alice_1.png"
+    newer_path = photos_dir / "alice_2.png"
+    _make_png(older_path, (230, 20, 20))
+    _make_png(newer_path, (220, 30, 30))
+    _make_png(photos_dir / "bob.png", (20, 20, 230))
+    os.utime(older_path, (1_700_000_000, 1_700_000_000))
+    os.utime(newer_path, (1_750_000_000, 1_750_000_000))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        res = client.post("/api/index", json={"folder_path": str(photos_dir)})
+        assert res.status_code == 200
+
+        stats = {}
+        for _ in range(100):
+            stats = client.get("/api/stats").json()
+            if stats["scan"]["status"] in ("completed", "error"):
+                break
+            time.sleep(0.05)
+
+        assert stats["scan"]["status"] == "completed", stats
+        assert stats["photo_count"] == 3
+        assert stats["face_count"] == 3
+        assert len(stats["synced_folders"]) == 1
+        assert stats["synced_folders"][0]["folder_path"] == str(photos_dir.resolve())
+        assert stats["synced_folders"][0]["photo_count"] == 3
+        assert stats["synced_folders"][0]["face_count"] == 3
+
+        search_res = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _png_bytes((240, 10, 10)), "image/png")},
+            data={"threshold": "0.5", "face_index": "0"},
+        )
+        assert search_res.status_code == 200
+        body = search_res.json()
+        assert isinstance(body["search_ms"], (int, float))
+        assert body["search_ms"] >= 0
+        filenames = [m["filename"] for m in body["matches"]]
+        assert filenames == ["alice_2.png", "alice_1.png"]
+        assert "bob.png" not in filenames
+        assert body["matches"][0]["format"] == "PNG"
+        assert body["matches"][0]["file_size"] > 0
+        assert isinstance(body["matches"][0]["taken_at"], str)
+        assert body["matches"][0]["taken_at"] > body["matches"][1]["taken_at"]
+
+        # Verify force re-sync re-indexes unchanged files
+        force_res = client.post(
+            "/api/index",
+            json={"folder_path": str(photos_dir), "force": True},
+        )
+        assert force_res.status_code == 200
+        for _ in range(100):
+            stats = client.get("/api/stats").json()
+            if stats["scan"]["status"] in ("completed", "error"):
+                break
+            time.sleep(0.05)
+        assert stats["scan"]["indexed_new"] == 3
+
+        pid = body["matches"][0]["photo_id"]
+        assert client.get(f"/api/thumbnails/{pid}").status_code == 200
+        assert client.get(f"/api/images/{pid}").status_code == 200
+        assert client.post("/api/photos/999999/reveal").status_code == 404
+
+
+def test_reveal_in_finder(tmp_path: Path, test_schema: str, monkeypatch) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    photo_path = photos_dir / "alice.png"
+    _make_png(photo_path, (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+
+    called: list[list[str]] = []
+
+    def fake_run(cmd, check=False):
+        called.append(cmd)
+        return None
+
+    monkeypatch.setattr("app.main.subprocess.run", fake_run)
+    monkeypatch.setattr("app.main.sys.platform", "darwin")
+
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        search_res = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _png_bytes((240, 10, 10)), "image/png")},
+            data={"threshold": "0.5", "face_index": "0"},
+        )
+        pid = search_res.json()["matches"][0]["photo_id"]
+        reveal_res = client.post(f"/api/photos/{pid}/reveal")
+        assert reveal_res.status_code == 200
+        assert called == [["open", "-R", str(photo_path)]]
+
+
+class MultiFaceMockEngine(FaceEngine):
+    """Detects a red face on the left half and/or a blue face on the right half."""
+
+    def __init__(self) -> None:
+        self.model_name = "mock-multi"
+        self.det_size = (640, 640)
+        self.providers = ["CPUExecutionProvider"]
+        self._app = object()
+
+    def load(self) -> None:
+        return None
+
+    def extract_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
+        h, w, _ = image_bgr.shape
+        faces: list[DetectedFace] = []
+        left_mean = image_bgr[:, : w // 2].mean(axis=(0, 1))
+        right_mean = image_bgr[:, w // 2 :].mean(axis=(0, 1))
+        if left_mean[2] > 180 and left_mean[0] < 80:
+            v = np.zeros(512, dtype=np.float32)
+            v[0] = 1.0
+            faces.append(DetectedFace(bbox=[5.0, 5.0, 50.0, 50.0], det_score=0.99, embedding=v))
+        if right_mean[0] > 180 and right_mean[2] < 80:
+            v = np.zeros(512, dtype=np.float32)
+            v[1] = 1.0
+            faces.append(DetectedFace(bbox=[65.0, 5.0, 110.0, 50.0], det_score=0.98, embedding=v))
+        return faces
+
+
+def _split_png(left_rgb: tuple[int, int, int], right_rgb: tuple[int, int, int]) -> bytes:
+    img = Image.new("RGB", (120, 120))
+    for x in range(120):
+        color = left_rgb if x < 60 else right_rgb
+        for y in range(120):
+            img.putpixel((x, y), color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_search_multiple_faces_intersection(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    (photos_dir / "alice_only.png").write_bytes(_split_png((230, 20, 20), (20, 230, 20)))
+    (photos_dir / "bob_only.png").write_bytes(_split_png((20, 230, 20), (20, 20, 230)))
+    (photos_dir / "both.png").write_bytes(_split_png((230, 20, 20), (20, 20, 230)))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MultiFaceMockEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        res = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _split_png((230, 20, 20), (20, 20, 230)), "image/png")},
+            data={"threshold": "0.5", "face_indices": "0,1"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert [m["filename"] for m in body["matches"]] == ["both.png"]
+        assert len(body["matches"][0]["bboxes"]) == 2
+        ref_indices = {mf["ref_index"] for mf in body["matches"][0]["matched_faces"]}
+        assert ref_indices == {0, 1}
+
+
+class CollageMockEngine(FaceEngine):
+    """Simulates a collage where Person A (red) and Person B (blue) each appear twice."""
+
+    def __init__(self) -> None:
+        self.model_name = "mock-collage"
+        self.det_size = (1024, 1024)
+        self.providers = ["CPUExecutionProvider"]
+        self._app = object()
+
+    def load(self) -> None:
+        return None
+
+    def extract_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
+        # Reference image is 120x120; collage image is 240x240
+        h, w, _ = image_bgr.shape
+        red = np.zeros(512, dtype=np.float32)
+        red[0] = 1.0
+        blue = np.zeros(512, dtype=np.float32)
+        blue[1] = 1.0
+        if w == 120:
+            return [
+                DetectedFace(bbox=[5.0, 5.0, 50.0, 50.0], det_score=0.99, embedding=red),
+                DetectedFace(bbox=[65.0, 5.0, 110.0, 50.0], det_score=0.98, embedding=blue),
+            ]
+        return [
+            DetectedFace(bbox=[10.0, 10.0, 50.0, 50.0], det_score=0.99, embedding=red),
+            DetectedFace(bbox=[130.0, 10.0, 170.0, 50.0], det_score=0.98, embedding=blue),
+            DetectedFace(bbox=[10.0, 130.0, 50.0, 170.0], det_score=0.97, embedding=red),
+            DetectedFace(bbox=[130.0, 130.0, 170.0, 170.0], det_score=0.96, embedding=blue),
+        ]
+
+
+def test_search_multiple_occurrences_same_person(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    Image.new("RGB", (240, 240), color=(100, 100, 100)).save(photos_dir / "collage.png")
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=CollageMockEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        # Single-face search should highlight both occurrences of Person A
+        single_res = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _png_bytes((200, 200, 200)), "image/png")},
+            data={"threshold": "0.5", "face_indices": "0"},
+        )
+        assert single_res.status_code == 200
+        assert len(single_res.json()["matches"][0]["matched_faces"]) == 2
+
+        # Both-faces search should highlight all 4 occurrences (2x ref 0, 2x ref 1)
+        both_res = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _png_bytes((200, 200, 200)), "image/png")},
+            data={"threshold": "0.5", "face_indices": "0,1"},
+        )
+        assert both_res.status_code == 200
+        matched = both_res.json()["matches"][0]["matched_faces"]
+        assert len(matched) == 4
+        assert sum(1 for m in matched if m["ref_index"] == 0) == 2
+        assert sum(1 for m in matched if m["ref_index"] == 1) == 2
+
+
+class SlowMockFaceEngine(MockFaceEngine):
+    def extract_faces(self, image_bgr: np.ndarray) -> list[DetectedFace]:
+        time.sleep(0.15)
+        return super().extract_faces(image_bgr)
+
+
+def test_cancel_scan(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    for i in range(6):
+        _make_png(photos_dir / f"img_{i}.png", (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=SlowMockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        start_res = client.post("/api/index", json={"folder_path": str(photos_dir)})
+        assert start_res.status_code == 200
+
+        time.sleep(0.1)
+        cancel_res = client.post("/api/index/cancel")
+        assert cancel_res.status_code == 200
+
+        stats = {}
+        for _ in range(100):
+            stats = client.get("/api/stats").json()
+            if stats["scan"]["status"] in ("cancelled", "completed", "error"):
+                break
+            time.sleep(0.05)
+
+        assert stats["scan"]["status"] == "cancelled"
+        assert stats["scan"]["processed"] < 6
+
+
+def test_parallel_batch_indexing(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    for i in range(7):
+        _make_png(photos_dir / f"batch_{i}.png", (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/index",
+            json={"folder_path": str(photos_dir), "concurrency": 3},
+        )
+        assert res.status_code == 200
+
+        stats = {}
+        for _ in range(100):
+            stats = client.get("/api/stats").json()
+            if stats["scan"]["status"] in ("completed", "error"):
+                break
+            time.sleep(0.05)
+
+        assert stats["scan"]["status"] == "completed"
+        assert stats["photo_count"] == 7
+        assert stats["face_count"] == 7
+
+
+def test_rename_and_delete_synced_folder(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    photo_file = photos_dir / "keep_on_disk.png"
+    _make_png(photo_file, (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            stats = client.get("/api/stats").json()
+            if stats["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        folder_id = stats["synced_folders"][0]["id"]
+
+        rename_res = client.patch(
+            f"/api/folders/{folder_id}",
+            json={"display_name": "Wedding Album"},
+        )
+        assert rename_res.status_code == 200
+        assert rename_res.json()["display_name"] == "Wedding Album"
+
+        del_res = client.delete(f"/api/folders/{folder_id}")
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted_photos"] == 1
+
+        after_stats = client.get("/api/stats").json()
+        assert after_stats["photo_count"] == 0
+        assert after_stats["face_count"] == 0
+        assert after_stats["synced_folders"] == []
+        # Original file on disk must remain untouched
+        assert photo_file.exists()
+
+
+def test_exif_metadata_extraction_and_null_fallback(tmp_path: Path, test_schema: str) -> None:
+    from PIL.TiffImagePlugin import IFDRational
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+
+    # Photo 1: JPEG with synthesized EXIF + GPS IFD
+    jpg_path = photos_dir / "with_exif.jpg"
+    img = Image.new("RGB", (120, 120), color=(230, 20, 20))
+    exif = Image.Exif()
+    exif[271] = "Canon"
+    exif[272] = "Canon EOS R3"
+    exif[305] = "Adobe Lightroom"
+    exif_ifd = exif.get_ifd(0x8769)
+    exif_ifd[33437] = IFDRational(20, 10)  # f/2.0
+    exif_ifd[33434] = IFDRational(1, 250)  # 1/250
+    exif_ifd[34855] = 800
+    exif_ifd[37386] = IFDRational(50, 1)   # 50mm
+    exif_ifd[42036] = "RF 50mm F1.2 L USM"
+    gps_ifd = exif.get_ifd(0x8825)
+    gps_ifd[1] = "N"
+    gps_ifd[2] = (IFDRational(23, 1), IFDRational(1, 1), IFDRational(20, 1))
+    gps_ifd[3] = "E"
+    gps_ifd[4] = (IFDRational(72, 1), IFDRational(34, 1), IFDRational(18, 1))
+    img.save(jpg_path, format="JPEG", exif=exif.tobytes())
+
+    # Photo 2: Plain PNG without EXIF -> optional columns must be None (NULL)
+    png_path = photos_dir / "no_exif.png"
+    _make_png(png_path, (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        res = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _png_bytes((240, 10, 10)), "image/png")},
+            data={"threshold": "0.5"},
+        )
+        assert res.status_code == 200
+        by_name = {m["filename"]: m for m in res.json()["matches"]}
+
+        exif_m = by_name["with_exif.jpg"]
+        assert exif_m["camera_make"] == "Canon"
+        assert exif_m["camera_model"] == "Canon EOS R3"
+        assert exif_m["lens_model"] == "RF 50mm F1.2 L USM"
+        assert exif_m["f_number"] == 2.0
+        assert exif_m["exposure_time"] == "1/250"
+        assert exif_m["iso"] == 800
+        assert exif_m["focal_length"] == 50.0
+        assert exif_m["software"] == "Adobe Lightroom"
+        assert exif_m["gps_latitude"] is not None and exif_m["gps_latitude"] > 23.0
+        assert exif_m["gps_longitude"] is not None and exif_m["gps_longitude"] > 72.5
+
+        plain_m = by_name["no_exif.png"]
+        assert plain_m["camera_make"] is None
+        assert plain_m["lens_model"] is None
+        assert plain_m["f_number"] is None
+        assert plain_m["gps_latitude"] is None
+        assert plain_m["software"] is None
+
+
+def _split_png_bytes() -> bytes:
+    img = Image.new("RGB", (120, 120), color=(230, 20, 20))
+    right = Image.new("RGB", (60, 120), color=(20, 20, 230))
+    img.paste(right, (60, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_people_precompute_and_hybrid_search(tmp_path: Path, test_schema: str) -> None:
+    photos_dir1 = tmp_path / "photos1"
+    photos_dir2 = tmp_path / "photos2"
+    photos_dir1.mkdir()
+    photos_dir2.mkdir()
+
+    # Photo 1: contains both Face 0 (red left) and Face 1 (blue right) via MultiFaceMockEngine
+    (photos_dir1 / "group_1.png").write_bytes(_split_png_bytes())
+    # Photo 2: contains only Face 0
+    _make_png(photos_dir1 / "solo_1.png", (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MultiFaceMockEngine(),
+    )
+    with TestClient(app) as client:
+        res = client.post("/api/index", json={"folder_path": str(photos_dir1)})
+        assert res.status_code == 200
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        # Save Face 0 as "Alice"
+        create_res = client.post(
+            "/api/people",
+            files={"file": ("ref.png", _png_bytes((230, 20, 20)), "image/png")},
+            data={"name": "Alice", "face_index": "0"},
+        )
+        assert create_res.status_code == 200
+        person = create_res.json()
+        pid = person["id"]
+        assert person["name"] == "Alice"
+        assert person["photo_count"] == 2
+
+        # List people
+        list_res = client.get("/api/people")
+        assert list_res.status_code == 200
+        assert len(list_res.json()["people"]) == 1
+
+        # Avatar
+        avatar_res = client.get(f"/api/people/{pid}/avatar")
+        assert avatar_res.status_code == 200
+        assert avatar_res.headers["content-type"] == "image/jpeg"
+
+        # Rename & Pin
+        assert person["is_pinned"] is False
+        rename_res = client.patch(f"/api/people/{pid}", json={"name": "Alice Smith"})
+        assert rename_res.status_code == 200
+        assert rename_res.json()["name"] == "Alice Smith"
+
+        pin_res = client.patch(f"/api/people/{pid}", json={"is_pinned": True})
+        assert pin_res.status_code == 200
+        assert pin_res.json()["is_pinned"] is True
+
+        unpin_res = client.patch(f"/api/people/{pid}", json={"is_pinned": False})
+        assert unpin_res.status_code == 200
+        assert unpin_res.json()["is_pinned"] is False
+
+        # Timeline
+        tl_res = client.get(f"/api/people/{pid}")
+        assert tl_res.status_code == 200
+        assert len(tl_res.json()["matches"]) == 2
+
+        # Single-face search uses precomputed
+        single_search = client.post(
+            "/api/search",
+            files={"file": ("ref.png", _png_bytes((230, 20, 20)), "image/png")},
+            data={"threshold": "0.5"},
+        )
+        assert single_search.status_code == 200
+        s_json = single_search.json()
+        assert s_json["used_precomputed"] is True
+        assert s_json["matched_people"] == [{"ref_index": 0, "person_id": pid, "name": "Alice Smith"}]
+        assert len(s_json["matches"]) == 2
+
+        # Hybrid multi-face search: ref face 0 is saved ("Alice Smith"), ref face 1 is unsaved
+        hybrid_search = client.post(
+            "/api/search",
+            files={"file": ("ref_group.png", _split_png_bytes(), "image/png")},
+            data={"threshold": "0.5", "face_indices": "0,1"},
+        )
+        assert hybrid_search.status_code == 200
+        h_json = hybrid_search.json()
+        assert h_json["used_precomputed"] is True
+        assert h_json["matched_people"] == [{"ref_index": 0, "person_id": pid, "name": "Alice Smith"}]
+        assert len(h_json["matches"]) == 1
+        assert h_json["matches"][0]["filename"] == "group_1.png"
+
+        # Incremental sync hook: index a second folder with another photo of Face 0
+        _make_png(photos_dir2 / "solo_2.png", (230, 20, 20))
+        res2 = client.post("/api/index", json={"folder_path": str(photos_dir2)})
+        assert res2.status_code == 200
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        tl_res2 = client.get(f"/api/people/{pid}")
+        assert tl_res2.status_code == 200
+        assert len(tl_res2.json()["matches"]) == 3
+
+        # Recompute matches and persist in DB
+        recompute_res = client.post(f"/api/people/{pid}/recompute?threshold=0.4&order=desc")
+        assert recompute_res.status_code == 200
+        assert len(recompute_res.json()["matches"]) == 3
+
+        # Save Face 1 as "Bob" and create a couple group "Alice & Bob"
+        create_bob = client.post(
+            "/api/people",
+            files={"file": ("bob.png", _png_bytes((20, 20, 230)), "image/png")},
+            data={"name": "Bob", "face_index": "0"},
+        )
+        assert create_bob.status_code == 200
+        bob_id = create_bob.json()["id"]
+
+        group_res = client.post(
+            "/api/people/group",
+            json={"name": "Alice & Bob", "member_ids": [pid, bob_id]},
+        )
+        assert group_res.status_code == 200
+        group_data = group_res.json()
+        assert group_data["name"] == "Alice & Bob"
+        assert group_data["photo_count"] == 1
+        group_id = group_data["id"]
+
+        group_tl = client.get(f"/api/people/{group_id}")
+        assert group_tl.status_code == 200
+        assert len(group_tl.json()["matches"]) == 1
+        assert group_tl.json()["matches"][0]["filename"] == "group_1.png"
+
+        assert client.delete(f"/api/people/{group_id}").status_code == 200
+        assert client.delete(f"/api/people/{bob_id}").status_code == 200
+
+        # Delete person
+        del_res = client.delete(f"/api/people/{pid}")
+        assert del_res.status_code == 200
+        assert client.get(f"/api/people/{pid}").status_code == 404
+        assert client.get(f"/api/people/{pid}/avatar").status_code == 404
+
+
+def test_tiled_detection_deduplication() -> None:
+    class TiledMockEngine(FaceEngine):
+        def __init__(self) -> None:
+            super().__init__(tiled_detection=True)
+            self.calls = 0
+
+        def load(self) -> None:
+            return None
+
+        def _extract_raw(self, image_bgr: np.ndarray) -> list[DetectedFace]:
+            self.calls += 1
+            h, w = image_bgr.shape[:2]
+            v = np.zeros(512, dtype=np.float32)
+            v[0] = 1.0
+            # Full frame sees a face in top-left; top-left tile sees the same face with higher det_score
+            if w >= 2000:
+                return [DetectedFace(bbox=[100.0, 100.0, 220.0, 220.0], det_score=0.80, embedding=v)]
+            if self.calls == 2:
+                return [
+                    DetectedFace(bbox=[102.0, 102.0, 222.0, 222.0], det_score=0.95, embedding=v),
+                    DetectedFace(bbox=[300.0, 300.0, 360.0, 360.0], det_score=0.42, embedding=v),
+                ]
+            return []
+
+    engine = TiledMockEngine()
+    large_img = np.zeros((2200, 2400, 3), dtype=np.uint8)
+    faces = engine.extract_faces(large_img)
+    # 1 full-frame + 4 tiles = 5 calls, deduplicated to 2 unique faces (keeping 0.95 over 0.80)
+    assert engine.calls == 5
+    assert len(faces) == 2
+    assert faces[0].det_score == 0.95
+    assert faces[1].det_score == 0.42

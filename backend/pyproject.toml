@@ -1,0 +1,30 @@
+[project]
+name = "kwikpic-backend"
+version = "0.1.0"
+description = "Local macOS face search backend powered by FastAPI and InsightFace (CoreML)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic-settings>=2.6.0",
+    "insightface>=0.7.3",
+    "onnxruntime>=1.19.0",
+    "opencv-python-headless>=4.10.0",
+    "numpy>=1.26.4,<3.0",
+    "pillow>=11.0.0",
+    "pillow-heif>=0.20.0",
+    "scikit-image<0.26",
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "httpx2>=0.1.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
