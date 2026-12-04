@@ -20,7 +20,9 @@ import {
   EyeOff,
   ImagePlus,
   Loader2,
+  Minus,
   Pencil,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
   X,
@@ -93,10 +95,10 @@ function PersonTimelineContent({
     setLoading(true);
     setError(null);
     try {
-      const [statsData, timeline] = await Promise.all([
+        const [statsData, timeline] = await Promise.all([
         fetchStats().catch(() => null),
         fetchPersonTimeline(personId, threshold ?? undefined, sortOrder),
-        new Promise((resolve) => setTimeout(resolve, 350)),
+        new Promise((resolve) => setTimeout(resolve, 500)),
       ]);
       if (statsData) setStats(statsData);
       setPerson(timeline.person);
@@ -198,7 +200,7 @@ function PersonTimelineContent({
                 <ArrowLeft className="h-4 w-4" />
               </Link>
 
-              {person && (
+              {person ? (
                 <>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
@@ -265,6 +267,14 @@ function PersonTimelineContent({
                     </p>
                   </div>
                 </>
+              ) : (
+                <div className="flex items-center gap-3.5">
+                  <div className="h-11 w-11 animate-pulse rounded-full bg-zinc-800" />
+                  <div className="space-y-1.5">
+                    <div className="h-4 w-28 animate-pulse rounded bg-zinc-800" />
+                    <div className="h-3 w-40 animate-pulse rounded bg-zinc-800/70" />
+                  </div>
+                </div>
               )}
             </div>
 
@@ -364,9 +374,43 @@ function PersonTimelineContent({
                   }}
                   className="threshold-slider w-24"
                 />
-                <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
-                  {effectiveThreshold.toFixed(2)}
-                </span>
+                <div className="inline-flex items-center rounded-lg border border-emerald-500/25 bg-zinc-950/80 p-0.5">
+                  <button
+                    type="button"
+                    disabled={effectiveThreshold <= 0.25}
+                    onClick={() =>
+                      setThreshold(
+                        Math.max(
+                          0.25,
+                          Number((effectiveThreshold - 0.02).toFixed(2))
+                        )
+                      )
+                    }
+                    aria-label="Decrease threshold"
+                    className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Minus className="h-3 w-3" />
+                  </button>
+                  <span className="min-w-[40px] text-center font-mono text-[11px] font-semibold text-emerald-300">
+                    {effectiveThreshold.toFixed(2)}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={effectiveThreshold >= 0.75}
+                    onClick={() =>
+                      setThreshold(
+                        Math.min(
+                          0.75,
+                          Number((effectiveThreshold + 0.02).toFixed(2))
+                        )
+                      )
+                    }
+                    aria-label="Increase threshold"
+                    className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -378,14 +422,24 @@ function PersonTimelineContent({
           )}
 
           {loading ? (
-            <div className="space-y-6">
-              {Array.from({ length: 2 }).map((_, gIdx) => (
+            <div className="space-y-7">
+              {[
+                ["flex-[1.3]", "flex-[0.8]", "flex-[1.5]", "flex-[1.1]"],
+                ["flex-[0.9]", "flex-[1.4]", "flex-[1.0]", "flex-[1.3]"],
+                ["flex-[1.5]", "flex-[0.9]", "flex-[1.2]", "flex-[0.9]"],
+              ].map((widths, gIdx) => (
                 <div key={gIdx} className="space-y-2.5">
-                  <div className="h-4 w-32 animate-pulse rounded bg-zinc-900" />
+                  <div className="flex items-center justify-between">
+                    <div className="h-4 w-32 animate-pulse rounded bg-zinc-800/80" />
+                    <div className="h-3 w-14 animate-pulse rounded bg-zinc-800/60" />
+                  </div>
                   <div className="flex gap-1">
-                    <div className="h-44 flex-1 animate-pulse rounded bg-zinc-900" />
-                    <div className="h-44 flex-[1.5] animate-pulse rounded bg-zinc-900" />
-                    <div className="h-44 flex-1 animate-pulse rounded bg-zinc-900" />
+                    {widths.map((flexClass, cIdx) => (
+                      <div
+                        key={cIdx}
+                        className={`h-48 ${flexClass} animate-pulse rounded bg-zinc-900/90`}
+                      />
+                    ))}
                   </div>
                 </div>
               ))}

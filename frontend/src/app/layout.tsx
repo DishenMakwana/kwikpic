@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "KwikPic — Local Face Search",
+  title: "KwikPic — Face Search",
   description:
     "100% local, privacy-preserving face search for your macOS photo library.",
 };

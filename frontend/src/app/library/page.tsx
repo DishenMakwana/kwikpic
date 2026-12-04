@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type JSX } from "react";
+import { Cpu, FolderCheck, Image as ImageIcon, Users } from "lucide-react";
 import { FolderScanner } from "@/components/FolderScanner";
 import { PageTransition } from "@/components/PageTransition";
 import { Sidebar } from "@/components/Sidebar";
@@ -27,6 +28,34 @@ export default function LibraryPage(): JSX.Element {
     refreshStats();
   }, [refreshStats]);
 
+  const kpis = [
+    {
+      label: "Indexed Photos",
+      value: stats ? stats.photo_count.toLocaleString() : null,
+      icon: ImageIcon,
+      accent: "text-emerald-400 bg-emerald-500/10 border-emerald-500/20",
+    },
+    {
+      label: "Indexed Faces",
+      value: stats ? stats.face_count.toLocaleString() : null,
+      icon: Users,
+      accent: "text-sky-400 bg-sky-500/10 border-sky-500/20",
+    },
+    {
+      label: "Synced Folders",
+      value: stats ? stats.synced_folders.length.toLocaleString() : null,
+      icon: FolderCheck,
+      accent: "text-violet-400 bg-violet-500/10 border-violet-500/20",
+    },
+    {
+      label: "Local Engine",
+      value: "CoreML · RAW",
+      sub: "JPG, PNG, WEBP, HEIC, DNG",
+      icon: Cpu,
+      accent: "text-amber-400 bg-amber-500/10 border-amber-500/20",
+    },
+  ];
+
   return (
     <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100 lg:flex-row">
       <Sidebar
@@ -45,6 +74,42 @@ export default function LibraryPage(): JSX.Element {
               Manage local macOS photo folders, run incremental syncs, or force
               re-sync EXIF metadata.
             </p>
+          </div>
+
+          {/* Bento KPI Summary Row */}
+          <div className="grid grid-cols-2 gap-3.5 xl:grid-cols-4">
+            {kpis.map((kpi) => {
+              const Icon = kpi.icon;
+              return (
+                <div
+                  key={kpi.label}
+                  className="flex items-center gap-3.5 rounded-2xl border border-white/[0.08] bg-zinc-900/60 p-4 shadow-lg shadow-black/20"
+                >
+                  <div
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${kpi.accent}`}
+                  >
+                    <Icon className="h-4.5 w-4.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-zinc-400">
+                      {kpi.label}
+                    </p>
+                    {kpi.value === null ? (
+                      <div className="mt-1 h-5 w-20 animate-pulse rounded bg-zinc-800" />
+                    ) : (
+                      <p className="truncate font-mono text-base font-semibold text-zinc-100">
+                        {kpi.value}
+                      </p>
+                    )}
+                    {kpi.sub && (
+                      <p className="truncate text-[10px] text-zinc-500">
+                        {kpi.sub}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <FolderScanner stats={stats} onScanComplete={refreshStats} />

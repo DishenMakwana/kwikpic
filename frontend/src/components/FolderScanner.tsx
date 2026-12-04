@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type JSX } from "react";
+import { useEffect, useMemo, useState, type JSX } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Check,
@@ -8,19 +8,20 @@ import {
   Clock,
   Copy,
   Cpu,
-  Database,
-  FolderCheck,
+  Folder,
   FolderSearch,
   Loader2,
   Minus,
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Square,
   Trash2,
   Users,
   X,
   XCircle,
+  Database,
 } from "lucide-react";
 import { DeleteFolderModal } from "@/components/DeleteFolderModal";
 import {
@@ -46,11 +47,20 @@ function formatLastSynced(iso: string | null | undefined): string {
   });
 }
 
+function getFolderDisplayName(folder: SyncedFolder): string {
+  const custom = folder.display_name?.trim();
+  if (custom) return custom;
+  const cleaned = folder.folder_path.replace(/[/\\]+$/, "");
+  const parts = cleaned.split(/[/\\]/);
+  return parts[parts.length - 1] || folder.folder_path;
+}
+
 export function FolderScanner({
   stats,
   onScanComplete,
 }: FolderScannerProps): JSX.Element {
   const [folderPath, setFolderPath] = useState("");
+  const [folderFilter, setFolderFilter] = useState("");
   const [concurrency, setConcurrency] = useState(5);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -77,9 +87,9 @@ export function FolderScanner({
     }, 1500);
   }
 
-  function startEditingFolder(folder: SyncedFolder, fallbackName: string) {
+  function startEditingFolder(folder: SyncedFolder) {
     setEditingFolderId(folder.id);
-    setEditingName(folder.display_name || fallbackName);
+    setEditingName(getFolderDisplayName(folder));
   }
 
   async function saveFolderName(folderId: number) {
@@ -191,216 +201,296 @@ export function FolderScanner({
       ? Math.min(100, Math.round((progress.processed / progress.total) * 100))
       : 0;
 
-  const syncedFolders = stats?.synced_folders ?? [];
+  const syncedFolders = useMemo(
+    () => stats?.synced_folders ?? [],
+    [stats?.synced_folders]
+  );
+
+  const filteredFolders = useMemo(() => {
+    const q = folderFilter.trim().toLowerCase();
+    if (!q) return syncedFolders;
+    return syncedFolders.filter(
+      (f) =>
+        getFolderDisplayName(f).toLowerCase().includes(q) ||
+        f.folder_path.toLowerCase().includes(q)
+    );
+  }, [syncedFolders, folderFilter]);
 
   return (
-    <section className="rounded-2xl border border-white/[0.08] bg-zinc-900/70 p-4 shadow-xl shadow-black/20">
-      <div className="mb-3 flex items-center justify-between">
-        <div>
-          <h2 className="text-sm font-semibold text-zinc-100">
-            Local Photo Library
-          </h2>
-          <p className="text-[11px] text-zinc-400">
-            PostgreSQL · .jpg, .png, .webp, .heic
-          </p>
+    <div className="space-y-6">
+      {/* Unified Sync Command Bar Card */}
+      <section className="rounded-2xl border border-white/[0.08] bg-zinc-900/60 p-5 shadow-xl shadow-black/20">
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Sync Local Folder
+            </h2>
+            <p className="text-xs text-zinc-400">
+              Enter a folder path to recursively index all nested subfolders
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-zinc-950/80 px-2.5 py-1 text-[11px] text-zinc-400">
+            <Cpu className="h-3 w-3 text-emerald-400" />
+            PostgreSQL · Local Indexer
+          </span>
         </div>
-      </div>
 
-      <form onSubmit={handleScan} className="space-y-2.5">
-        <div className="relative">
-          <FolderSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-          <input
-            type="text"
-            value={folderPath}
-            onChange={(e) => setFolderPath(e.target.value)}
-            placeholder="/Users/you/Pictures"
-            className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/90 py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500/80 focus:outline-none"
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center gap-2 rounded-xl border border-white/[0.08] bg-zinc-950/90 px-2.5 py-1.5 text-xs">
-            <span className="inline-flex items-center gap-1.5 pl-1 text-zinc-400">
-              <Cpu className="h-3.5 w-3.5 text-emerald-400" />
-              <span>Parallel</span>
-            </span>
-            <div className="flex items-center rounded-lg border border-white/[0.08] bg-zinc-900/90 p-0.5">
+        <form
+          onSubmit={handleScan}
+          className="flex flex-col gap-2.5 lg:flex-row lg:items-center"
+        >
+          <div className="relative min-w-0 flex-1">
+            <FolderSearch className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              value={folderPath}
+              onChange={(e) => setFolderPath(e.target.value)}
+              placeholder="/Users/you/Pictures"
+              className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/90 py-2.5 pl-10 pr-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+            />
+            {folderPath && !isRunning && (
               <button
                 type="button"
-                disabled={isRunning || concurrency <= 1}
-                onClick={() => setConcurrency((c) => Math.max(1, c - 1))}
-                aria-label="Decrease parallel workers"
-                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                onClick={() => setFolderPath("")}
+                aria-label="Clear path"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
               >
-                <Minus className="h-3 w-3" />
+                <X className="h-3.5 w-3.5" />
               </button>
-              <input
-                type="number"
-                min={1}
-                max={16}
-                value={concurrency}
-                disabled={isRunning}
-                onChange={(e) => {
-                  const n = parseInt(e.target.value, 10);
-                  if (!Number.isNaN(n)) {
-                    setConcurrency(Math.max(1, Math.min(16, n)));
-                  }
-                }}
-                aria-label="Parallel workers"
-                className="w-8 bg-transparent text-center font-mono text-xs font-semibold text-zinc-100 [appearance:textfield] focus:outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-xl border border-white/[0.08] bg-zinc-950/90 px-2.5 py-1.5 text-xs">
+              <span className="pl-1 text-zinc-400">Workers</span>
+              <div className="flex items-center rounded-lg border border-white/[0.08] bg-zinc-900/90 p-0.5">
+                <button
+                  type="button"
+                  disabled={isRunning || concurrency <= 1}
+                  onClick={() => setConcurrency((c) => Math.max(1, c - 1))}
+                  aria-label="Decrease parallel workers"
+                  className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Minus className="h-3 w-3" />
+                </button>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={concurrency}
+                  disabled={isRunning}
+                  onChange={(e) => {
+                    const n = parseInt(e.target.value, 10);
+                    if (!Number.isNaN(n)) {
+                      setConcurrency(Math.max(1, Math.min(16, n)));
+                    }
+                  }}
+                  aria-label="Parallel workers"
+                  className="w-7 bg-transparent text-center font-mono text-xs font-semibold text-zinc-100 [appearance:textfield] focus:outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                />
+                <button
+                  type="button"
+                  disabled={isRunning || concurrency >= 16}
+                  onClick={() => setConcurrency((c) => Math.min(16, c + 1))}
+                  aria-label="Increase parallel workers"
+                  className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isRunning || !folderPath.trim()}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isRunning ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Scanning...
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Sync Folder
+                </>
+              )}
+            </button>
+
+            {isRunning ? (
+              <button
+                type="button"
+                onClick={handleCancel}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/25"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!folderPath.trim()}
+                onClick={() => triggerScan(folderPath, true)}
+                title="Re-scan all files and refresh EXIF metadata"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/[0.1] bg-zinc-950/80 px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Force Re-sync
+              </button>
+            )}
+          </div>
+        </form>
+
+        {error && (
+          <p className="mt-3 rounded-xl border border-red-900/60 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-300">
+            {error}
+          </p>
+        )}
+
+        {progress && progress.status !== "idle" && (
+          <div className="mt-3.5 space-y-2 rounded-xl border border-white/[0.06] bg-zinc-950/70 p-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-zinc-400">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                {progress.status === "completed" && (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                )}
+                {progress.status === "cancelled" && (
+                  <XCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                )}
+                <span
+                  className={`truncate ${
+                    progress.status === "completed"
+                      ? "font-medium text-emerald-300"
+                      : progress.status === "cancelled"
+                        ? "font-medium text-amber-300"
+                        : ""
+                  }`}
+                >
+                  {progress.current_file
+                    ? `Processing: ${progress.current_file}`
+                    : progress.status === "completed"
+                      ? `Process completed — ${progress.message || "Sync finished."}`
+                      : progress.message || "Ready"}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-zinc-300">
+                {progress.processed}/{progress.total} ({pct}%)
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  progress.status === "error"
+                    ? "bg-red-500"
+                    : progress.status === "completed"
+                      ? "bg-emerald-500"
+                      : progress.status === "cancelled"
+                        ? "bg-amber-500"
+                        : "bg-emerald-400"
+                }`}
+                style={{ width: `${pct}%` }}
               />
-              <button
-                type="button"
-                disabled={isRunning || concurrency >= 16}
-                onClick={() => setConcurrency((c) => Math.min(16, c + 1))}
-                aria-label="Increase parallel workers"
-                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Plus className="h-3 w-3" />
-              </button>
             </div>
           </div>
-          <button
-            type="submit"
-            disabled={isRunning || !folderPath.trim()}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {isRunning ? (
-              <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Scanning...
-              </>
-            ) : (
-              <>
-                <RefreshCw className="h-3.5 w-3.5" />
-                Sync Folder
-              </>
+        )}
+      </section>
+
+      {/* Synced Folders Bento Grid */}
+      <section className="rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 shadow-xl shadow-black/20">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Synced Folders
+            </h2>
+            {stats !== null && (
+              <span className="rounded-full border border-white/[0.08] bg-zinc-950/80 px-2.5 py-0.5 font-mono text-[11px] font-medium text-zinc-400">
+                {syncedFolders.length}
+              </span>
             )}
-          </button>
-          {isRunning ? (
-            <button
-              type="button"
-              onClick={handleCancel}
-              className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/25"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-              Stop
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={!folderPath.trim()}
-              onClick={() => triggerScan(folderPath, true)}
-              title="Re-scan all files and refresh EXIF metadata"
-              className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/[0.1] bg-zinc-950/70 px-4 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Force Re-sync
-            </button>
+          </div>
+
+          {syncedFolders.length > 0 && (
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={folderFilter}
+                onChange={(e) => setFolderFilter(e.target.value)}
+                placeholder="Filter folders..."
+                className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/80 py-1.5 pl-8 pr-7 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
+              />
+              {folderFilter && (
+                <button
+                  type="button"
+                  onClick={() => setFolderFilter("")}
+                  aria-label="Clear filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
           )}
         </div>
-      </form>
 
-      {error && (
-        <p className="mt-2.5 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-[11px] text-red-300">
-          {error}
-        </p>
-      )}
-
-      {progress && progress.status !== "idle" && (
-        <div className="mt-3 space-y-1.5 rounded-xl border border-white/[0.06] bg-zinc-950/60 p-3">
-          <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-            <span className="inline-flex min-w-0 items-center gap-1.5">
-              {progress.status === "completed" && (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-              )}
-              {progress.status === "cancelled" && (
-                <XCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-              )}
-              <span
-                className={`truncate ${
-                  progress.status === "completed"
-                    ? "font-medium text-emerald-300"
-                    : progress.status === "cancelled"
-                      ? "font-medium text-amber-300"
-                      : ""
-                }`}
-              >
-                {progress.current_file
-                  ? `Processing: ${progress.current_file}`
-                  : progress.status === "completed"
-                    ? `Process completed — ${progress.message || "Sync finished."}`
-                    : progress.message || "Ready"}
-              </span>
-            </span>
-            <span className="shrink-0 font-mono text-zinc-300">
-              {progress.processed}/{progress.total} ({pct}%)
-            </span>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-            <div
-              className={`h-full transition-all duration-300 ${
-                progress.status === "error"
-                  ? "bg-red-500"
-                  : progress.status === "completed"
-                    ? "bg-emerald-500"
-                    : progress.status === "cancelled"
-                      ? "bg-amber-500"
-                      : "bg-sky-500"
-              }`}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-        </div>
-      )}
-
-      {stats === null ? (
-        <div className="mt-3 border-t border-white/[0.06] pt-3">
-          <div className="mb-2.5 h-3 w-28 animate-pulse rounded bg-zinc-800/80" />
-          <div className="space-y-2.5">
-            {Array.from({ length: 6 }).map((_, idx) => (
+        {stats === null ? (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+            {Array.from({ length: 9 }).map((_, idx) => (
               <div
                 key={idx}
-                className="animate-pulse rounded-xl border border-white/[0.06] bg-zinc-950/60 p-3.5"
+                className="animate-pulse rounded-2xl border border-white/[0.06] bg-zinc-950/60 p-4"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <div className="h-4 w-4 rounded bg-zinc-800" />
-                    <div className="h-4 w-40 rounded bg-zinc-800" />
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <div className="h-5 w-16 rounded-full bg-zinc-800/80" />
-                    <div className="h-5 w-16 rounded-full bg-zinc-800/80" />
-                    <div className="h-5 w-24 rounded bg-zinc-800/60" />
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="h-9 w-9 rounded-xl bg-zinc-800/90" />
+                    <div className="space-y-1.5">
+                      <div className="h-4 w-32 rounded bg-zinc-800" />
+                      <div className="h-2.5 w-44 rounded bg-zinc-800/60" />
+                    </div>
                   </div>
                 </div>
-                <div className="mt-2 h-3 w-72 max-w-full rounded bg-zinc-800/50" />
+                <div className="mt-4 flex items-center justify-between border-t border-white/[0.05] pt-3">
+                  <div className="flex gap-2">
+                    <div className="h-5 w-16 rounded-md bg-zinc-800/80" />
+                    <div className="h-5 w-16 rounded-md bg-zinc-800/80" />
+                  </div>
+                  <div className="h-4 w-20 rounded bg-zinc-800/60" />
+                </div>
               </div>
             ))}
           </div>
-        </div>
-      ) : syncedFolders.length > 0 && (
-        <div className="mt-3 border-t border-white/[0.06] pt-3">
-          <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-            Synced Folders
+        ) : syncedFolders.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-14 text-center">
+            <Folder className="mb-2.5 h-8 w-8 text-zinc-600" />
+            <p className="text-sm font-medium text-zinc-300">
+              No folders synced yet
+            </p>
+            <p className="mt-1 text-xs text-zinc-500">
+              Paste a macOS folder path above to start indexing your photos.
+            </p>
+          </div>
+        ) : filteredFolders.length === 0 ? (
+          <p className="py-10 text-center text-xs text-zinc-500">
+            No synced folders match &ldquo;{folderFilter}&rdquo;.
           </p>
-          <div className="space-y-2.5">
+        ) : (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
             <AnimatePresence initial={false}>
-              {syncedFolders.map((folder, idx) => {
-                const fallbackName =
-                  folder.folder_path.split("/").filter(Boolean).pop() ||
-                  folder.folder_path;
-                const displayName = folder.display_name || fallbackName;
+              {filteredFolders.map((folder, idx) => {
+                const displayName = getFolderDisplayName(folder);
                 const isSelected = folderPath === folder.folder_path;
                 const isCopied = copiedFolderId === folder.id;
                 const isEditing = editingFolderId === folder.id;
                 return (
                   <motion.div
                     key={folder.id}
+                    layout
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, scale: 0.97 }}
                     transition={{
                       duration: 0.2,
-                      delay: Math.min(idx * 0.04, 0.2),
+                      delay: Math.min(idx * 0.025, 0.18),
                     }}
                     onClick={() =>
                       !isEditing && setFolderPath(folder.folder_path)
@@ -413,146 +503,162 @@ export function FolderScanner({
                         setFolderPath(folder.folder_path);
                       }
                     }}
-                    className={`cursor-pointer rounded-xl border p-3.5 text-left transition ${
+                    className={`group flex cursor-pointer flex-col justify-between rounded-2xl border p-4 text-left transition ${
                       isSelected
-                        ? "border-sky-500/40 bg-sky-500/10 text-zinc-100"
-                        : "border-white/[0.06] bg-zinc-950/60 text-zinc-300 hover:border-white/[0.14] hover:bg-zinc-900/80"
+                        ? "border-emerald-500/45 bg-emerald-500/[0.06] shadow-lg shadow-emerald-950/20"
+                        : "border-white/[0.07] bg-zinc-950/60 hover:border-white/[0.15] hover:bg-zinc-900/70"
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div
-                        className="flex min-w-0 items-center gap-2"
-                        onClick={(e) => isEditing && e.stopPropagation()}
-                      >
-                        <FolderCheck className="h-4 w-4 shrink-0 text-emerald-400" />
-                        {isEditing ? (
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={editingName}
-                              autoFocus
-                              onChange={(e) => setEditingName(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  saveFolderName(folder.id);
-                                } else if (e.key === "Escape") {
-                                  setEditingFolderId(null);
-                                }
-                              }}
-                              className="w-56 rounded-lg border border-sky-500/50 bg-zinc-900 px-2.5 py-1 text-sm font-medium text-zinc-100 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              disabled={savingName || !editingName.trim()}
-                              onClick={() => saveFolderName(folder.id)}
-                              title="Save name"
-                              className="rounded-lg bg-emerald-500 p-1.5 text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingFolderId(null)}
-                              title="Cancel"
-                              className="rounded-lg border border-white/[0.1] bg-zinc-900 p-1.5 text-zinc-300 transition hover:bg-zinc-800"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div
+                          className="flex min-w-0 flex-1 items-center gap-2.5"
+                          onClick={(e) => isEditing && e.stopPropagation()}
+                        >
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-500/20 bg-emerald-500/10 text-emerald-400">
+                            <Folder className="h-4 w-4" />
                           </div>
-                        ) : (
-                          <>
-                            <span className="truncate text-sm font-semibold text-zinc-100">
-                              {displayName}
-                            </span>
+
+                          {isEditing ? (
+                            <div className="flex min-w-0 flex-1 items-center gap-1">
+                              <input
+                                type="text"
+                                value={editingName}
+                                autoFocus
+                                onChange={(e) => setEditingName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void saveFolderName(folder.id);
+                                  } else if (e.key === "Escape") {
+                                    setEditingFolderId(null);
+                                  }
+                                }}
+                                className="min-w-0 flex-1 rounded-lg border border-emerald-500/50 bg-zinc-900 px-2 py-1 text-xs font-medium text-zinc-100 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingName || !editingName.trim()}
+                                onClick={() => void saveFolderName(folder.id)}
+                                title="Save name"
+                                className="rounded-lg bg-emerald-500 p-1 text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingFolderId(null)}
+                                title="Cancel"
+                                className="rounded-lg border border-white/[0.1] bg-zinc-900 p-1 text-zinc-300 transition hover:bg-zinc-800"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                              <h3 className="truncate text-sm font-semibold text-zinc-100">
+                                {displayName}
+                              </h3>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  startEditingFolder(folder);
+                                }}
+                                title="Rename folder label"
+                                className="rounded-md p-1 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-zinc-200 group-hover:opacity-100"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {!isEditing && (
+                          <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
-                              title="Edit folder name"
+                              disabled={isRunning}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                startEditingFolder(folder, fallbackName);
+                                setFolderPath(folder.folder_path);
+                                void triggerScan(folder.folder_path, false);
                               }}
-                              className="rounded-md p-1 text-zinc-500 transition hover:bg-white/[0.08] hover:text-zinc-200"
+                              title="Sync this folder"
+                              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-emerald-300 disabled:opacity-40"
                             >
-                              <Pencil className="h-3.5 w-3.5" />
+                              <RefreshCw className="h-3.5 w-3.5" />
                             </button>
-                          </>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCopyFolderPath(
+                                  folder.id,
+                                  folder.folder_path
+                                );
+                              }}
+                              title="Copy folder path"
+                              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+                            >
+                              {isCopied ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRunning}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFolderToDelete(folder);
+                              }}
+                              title="Remove folder from database"
+                              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-rose-950/60 hover:text-rose-300 disabled:opacity-40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         )}
                       </div>
 
-                      <div
-                        className="flex flex-wrap items-center gap-2"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/90 px-2.5 py-1 text-[11px] text-zinc-300">
-                          <Database className="h-3 w-3 text-emerald-400" />
-                          Indexed Photos:{" "}
-                          <span className="font-mono font-semibold text-zinc-100">
-                            {folder.photo_count}
-                          </span>
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/90 px-2.5 py-1 text-[11px] text-zinc-300">
-                          <Users className="h-3 w-3 text-sky-400" />
-                          Indexed Faces:{" "}
-                          <span className="font-mono font-semibold text-zinc-100">
-                            {folder.face_count}
-                          </span>
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-zinc-900/90 px-2.5 py-1 text-[11px] text-zinc-300">
-                          <Clock className="h-3 w-3 text-amber-400" />
-                          Last Synced:{" "}
-                          <span className="font-medium text-zinc-100">
-                            {formatLastSynced(folder.last_synced_at)}
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleCopyFolderPath(folder.id, folder.folder_path)
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800"
-                        >
-                          {isCopied ? (
-                            <>
-                              <Check className="h-3 w-3 text-emerald-400" />
-                              Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3 w-3" />
-                              Copy Path
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setFolderToDelete(folder)}
-                          title="Delete record from database"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          Delete
-                        </button>
-                      </div>
+                      <p className="mt-2.5 break-all font-mono text-[11px] leading-relaxed text-zinc-400">
+                        {folder.folder_path}
+                      </p>
                     </div>
 
-                    <p className="mt-2 break-all font-mono text-xs text-zinc-400">
-                      {folder.folder_path}
-                    </p>
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3 text-[11px]">
+                      <div className="flex items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 font-mono font-medium text-emerald-300">
+                          <Database className="h-3 w-3" />
+                          {folder.photo_count.toLocaleString()}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-md border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 font-mono font-medium text-sky-300">
+                          <Users className="h-3 w-3" />
+                          {folder.face_count.toLocaleString()}
+                        </span>
+                      </div>
+
+                      <span className="inline-flex items-center gap-1 text-[10px] text-zinc-500">
+                        <Clock className="h-3 w-3" />
+                        {formatLastSynced(folder.last_synced_at)}
+                      </span>
+                    </div>
                   </motion.div>
                 );
               })}
             </AnimatePresence>
           </div>
-        </div>
-      )}
+        )}
+      </section>
 
       <DeleteFolderModal
         folder={folderToDelete}
         isDeleting={isDeleting}
-        onCancel={() => setFolderToDelete(null)}
+        onCancel={() => !isDeleting && setFolderToDelete(null)}
         onConfirm={handleConfirmDelete}
       />
-    </section>
+    </div>
   );
 }
