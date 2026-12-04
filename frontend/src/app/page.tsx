@@ -29,6 +29,7 @@ function FaceSearchContent(): JSX.Element {
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [initialLoading, setInitialLoading] = useState(true);
   const [threshold, setThreshold] = useState(0.55);
   const [selectedFaceIndices, setSelectedFaceIndices] = useState<number[]>([0]);
   const [detectedFaces, setDetectedFaces] = useState<ReferenceFace[]>([]);
@@ -75,15 +76,20 @@ function FaceSearchContent(): JSX.Element {
 
   const refreshStats = useCallback(async () => {
     try {
-      const data = await fetchStats();
+      const [data] = await Promise.all([
+        fetchStats(),
+        new Promise((resolve) => setTimeout(resolve, 350)),
+      ]);
       setStats(data);
     } catch {
-      // Backend might still be booting
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    } finally {
+      setInitialLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    refreshStats();
+    void refreshStats();
   }, [refreshStats]);
 
   async function handleSearch(
@@ -94,7 +100,10 @@ function FaceSearchContent(): JSX.Element {
     setIsSearching(true);
     setSearchError(null);
     try {
-      const res = await searchByFace(file, currentThreshold, faceIndices);
+      const [res] = await Promise.all([
+        searchByFace(file, currentThreshold, faceIndices),
+        new Promise((resolve) => setTimeout(resolve, 350)),
+      ]);
       setMatches(res.matches);
       setTotalIndexedFaces(res.total_indexed_faces);
       setSearchMs(typeof res.search_ms === "number" ? res.search_ms : null);
@@ -129,6 +138,10 @@ function FaceSearchContent(): JSX.Element {
     const idx = sortedList.findIndex((m) => m.photo_id === match.photo_id);
     setLightboxList(sortedList);
     setActiveMatchIndex(idx >= 0 ? idx : 0);
+  }
+
+  if (initialLoading) {
+    return <FaceSearchPageSkeleton />;
   }
 
   return (
@@ -183,9 +196,39 @@ function FaceSearchContent(): JSX.Element {
   );
 }
 
+function FaceSearchPageSkeleton(): JSX.Element {
+  return (
+    <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100 lg:flex-row">
+      <div className="hidden w-[252px] shrink-0 border-r border-white/[0.08] bg-[#111214] p-4 lg:block">
+        <div className="mb-6 flex items-center gap-3">
+          <div className="h-10 w-10 animate-pulse rounded-xl bg-zinc-800" />
+          <div className="space-y-1.5">
+            <div className="h-4 w-20 animate-pulse rounded bg-zinc-800" />
+            <div className="h-3 w-16 animate-pulse rounded bg-zinc-800/70" />
+          </div>
+        </div>
+        <div className="space-y-2">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div
+              key={i}
+              className="h-10 animate-pulse rounded-xl bg-zinc-900/90"
+            />
+          ))}
+        </div>
+      </div>
+      <main className="flex min-w-0 flex-1 flex-col p-5 sm:p-7 lg:p-8">
+        <div className="flex w-full flex-1 flex-col gap-6">
+          <div className="h-[246px] animate-pulse rounded-2xl border border-white/[0.08] bg-zinc-900/60 p-5" />
+          <div className="flex-1 animate-pulse rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5" />
+        </div>
+      </main>
+    </div>
+  );
+}
+
 export default function HomePage() {
   return (
-    <Suspense fallback={<div className="min-h-screen bg-zinc-950" />}>
+    <Suspense fallback={<FaceSearchPageSkeleton />}>
       <FaceSearchContent />
     </Suspense>
   );

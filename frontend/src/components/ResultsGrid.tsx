@@ -151,12 +151,12 @@ export function ResultsGrid({
               : "0 photos"}
           </span>
 
-          {/* Sort Field & Order Controls (synced with URL params) */}
-          <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-zinc-950/80 p-0.5">
+          {/* Unified Sort, Layout & Face Boxes Toolbar */}
+          <div className="inline-flex flex-wrap items-center rounded-xl border border-white/[0.08] bg-zinc-950/80 p-1">
             <button
               type="button"
               onClick={() => onSortChange("date", sortOrder)}
-              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 sortBy === "date"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -167,7 +167,7 @@ export function ResultsGrid({
             <button
               type="button"
               onClick={() => onSortChange("similarity", sortOrder)}
-              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 sortBy === "similarity"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -175,14 +175,13 @@ export function ResultsGrid({
             >
               Similarity
             </button>
-            <span className="mx-1 h-3.5 w-px bg-white/[0.1]" />
             <button
               type="button"
               onClick={() =>
                 onSortChange(sortBy, sortOrder === "desc" ? "asc" : "desc")
               }
               title={`Toggle sort direction (currently ${sortOrder.toUpperCase()})`}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-emerald-300 transition hover:bg-zinc-800"
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-zinc-800"
             >
               {sortOrder === "desc" ? (
                 <ArrowDownWideNarrow className="h-3.5 w-3.5" />
@@ -191,14 +190,14 @@ export function ResultsGrid({
               )}
               <span>{orderLabel}</span>
             </button>
-          </div>
 
-          <div className="inline-flex rounded-xl border border-white/[0.08] bg-zinc-950/80 p-0.5">
+            <span className="mx-1 h-4 w-px bg-white/[0.08]" />
+
             <button
               type="button"
               onClick={() => setViewMode("timeline")}
               title="Google Photos Timeline View"
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 viewMode === "timeline"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -211,7 +210,7 @@ export function ResultsGrid({
               type="button"
               onClick={() => setViewMode("masonry")}
               title="Pinterest Masonry View"
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 viewMode === "masonry"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -224,7 +223,7 @@ export function ResultsGrid({
               type="button"
               onClick={() => setViewMode("grid")}
               title="Uniform Grid View"
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 viewMode === "grid"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
@@ -233,35 +232,63 @@ export function ResultsGrid({
               <LayoutGrid className="h-3.5 w-3.5" />
               Grid
             </button>
-          </div>
 
-          <button
-            type="button"
-            onClick={() => setShowBoxes((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-950/80 px-3 py-1.5 text-xs text-zinc-300 transition hover:bg-zinc-800"
-          >
-            {showBoxes ? (
-              <Eye className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <EyeOff className="h-3.5 w-3.5 text-zinc-500" />
-            )}
-            {showBoxes ? "Face Boxes" : "Boxes Hidden"}
-          </button>
+            <span className="mx-1 h-4 w-px bg-white/[0.08]" />
+
+            <button
+              type="button"
+              onClick={() => setShowBoxes((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition hover:bg-zinc-800 ${
+                showBoxes ? "text-zinc-200" : "text-zinc-400"
+              }`}
+            >
+              {showBoxes ? (
+                <Eye className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5 text-zinc-500" />
+              )}
+              <span>{showBoxes ? "Face Boxes" : "Boxes Hidden"}</span>
+            </button>
+          </div>
         </div>
       </div>
 
       {isSearching ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-          {Array.from({ length: 10 }).map((_, i) => (
-            <motion.div
-              key={i}
-              initial={{ opacity: 0 }}
-              animate={{ opacity: [0.4, 0.75, 0.4] }}
-              transition={{ duration: 1.2, repeat: Infinity, delay: i * 0.06 }}
-              className="aspect-[3/4] rounded-2xl border border-white/[0.05] bg-zinc-900/80"
-            />
-          ))}
-        </div>
+        viewMode === "timeline" ? (
+          <div className="space-y-7">
+            {[
+              ["flex-[1.3]", "flex-[0.8]", "flex-[1.5]", "flex-[1.1]"],
+              ["flex-[0.9]", "flex-[1.4]", "flex-[1.0]", "flex-[1.3]"],
+            ].map((widths, gIdx) => (
+              <div key={gIdx} className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="h-4 w-32 animate-pulse rounded bg-zinc-800/80" />
+                  <div className="h-3 w-14 animate-pulse rounded bg-zinc-800/60" />
+                </div>
+                <div className="flex gap-1">
+                  {widths.map((flexClass, cIdx) => (
+                    <div
+                      key={cIdx}
+                      className={`h-48 ${flexClass} animate-pulse rounded bg-zinc-900/90`}
+                    />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-4">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <motion.div
+                key={i}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: [0.4, 0.75, 0.4] }}
+                transition={{ duration: 1.2, repeat: Infinity, delay: i * 0.06 }}
+                className="aspect-[3/4] rounded-2xl border border-white/[0.05] bg-zinc-900/80"
+              />
+            ))}
+          </div>
+        )
       ) : !hasSearched ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-6 text-center">
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-900 ring-1 ring-white/[0.08]">

@@ -13,7 +13,10 @@ export default function LibraryPage(): JSX.Element {
 
   const refreshStats = useCallback(async () => {
     try {
-      const data = await fetchStats();
+      const [data] = await Promise.all([
+        fetchStats(),
+        new Promise((resolve) => setTimeout(resolve, 350)),
+      ]);
       setStats(data);
     } catch {
       // Backend might still be booting

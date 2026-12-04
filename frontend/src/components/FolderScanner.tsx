@@ -352,7 +352,32 @@ export function FolderScanner({
         </div>
       )}
 
-      {syncedFolders.length > 0 && (
+      {stats === null ? (
+        <div className="mt-3 border-t border-white/[0.06] pt-3">
+          <div className="mb-2.5 h-3 w-28 animate-pulse rounded bg-zinc-800/80" />
+          <div className="space-y-2.5">
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="animate-pulse rounded-xl border border-white/[0.06] bg-zinc-950/60 p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="h-4 w-4 rounded bg-zinc-800" />
+                    <div className="h-4 w-40 rounded bg-zinc-800" />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="h-5 w-16 rounded-full bg-zinc-800/80" />
+                    <div className="h-5 w-16 rounded-full bg-zinc-800/80" />
+                    <div className="h-5 w-24 rounded bg-zinc-800/60" />
+                  </div>
+                </div>
+                <div className="mt-2 h-3 w-72 max-w-full rounded bg-zinc-800/50" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : syncedFolders.length > 0 && (
         <div className="mt-3 border-t border-white/[0.06] pt-3">
           <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
             Synced Folders

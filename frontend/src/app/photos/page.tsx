@@ -116,6 +116,7 @@ function AllPhotosContent(): JSX.Element {
             order: sortOrder,
             folderId: selectedFolderId,
           }),
+          new Promise((resolve) => setTimeout(resolve, 350)),
         ]);
         if (cancelled) return;
         if (statsData) setStats(statsData);
@@ -401,9 +402,27 @@ function AllPhotosContent(): JSX.Element {
             )}
 
             {loading ? (
-              <div className="flex min-h-[320px] items-center justify-center gap-2 text-sm text-zinc-400">
-                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-                <span>Loading synced photos...</span>
+              <div className="space-y-7">
+                {[
+                  ["flex-[1.3]", "flex-[0.8]", "flex-[1.5]", "flex-[1.1]"],
+                  ["flex-[0.9]", "flex-[1.4]", "flex-[1.0]", "flex-[1.3]"],
+                  ["flex-[1.5]", "flex-[0.9]", "flex-[1.2]", "flex-[0.9]"],
+                ].map((widths, gIdx) => (
+                  <div key={gIdx} className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div className="h-4 w-32 animate-pulse rounded bg-zinc-800/80" />
+                      <div className="h-3 w-14 animate-pulse rounded bg-zinc-800/60" />
+                    </div>
+                    <div className="flex gap-1">
+                      {widths.map((flexClass, cIdx) => (
+                        <div
+                          key={cIdx}
+                          className={`h-48 ${flexClass} animate-pulse rounded bg-zinc-900/90`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : photos.length === 0 ? (
               <div className="flex min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-14 text-center">

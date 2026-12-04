@@ -96,6 +96,7 @@ function PersonTimelineContent({
       const [statsData, timeline] = await Promise.all([
         fetchStats().catch(() => null),
         fetchPersonTimeline(personId, threshold ?? undefined, sortOrder),
+        new Promise((resolve) => setTimeout(resolve, 350)),
       ]);
       if (statsData) setStats(statsData);
       setPerson(timeline.person);

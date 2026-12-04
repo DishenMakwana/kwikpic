@@ -41,6 +41,7 @@ export default function PeoplePage(): JSX.Element {
       const [statsData, peopleData] = await Promise.all([
         fetchStats().catch(() => null),
         fetchPeople(),
+        new Promise((resolve) => setTimeout(resolve, 350)),
       ]);
       if (statsData) setStats(statsData);
       setPeople(peopleData);
@@ -178,11 +179,16 @@ export default function PeoplePage(): JSX.Element {
 
           {loading ? (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {Array.from({ length: 5 }).map((_, idx) => (
+              {Array.from({ length: 15 }).map((_, idx) => (
                 <div
                   key={idx}
-                  className="aspect-square animate-pulse rounded-xl bg-zinc-900/90"
-                />
+                  className="relative aspect-square animate-pulse overflow-hidden rounded-xl border border-white/[0.05] bg-zinc-900/90"
+                >
+                  <div className="absolute inset-x-3 bottom-3 space-y-1.5">
+                    <div className="h-3.5 w-24 rounded bg-zinc-800" />
+                    <div className="h-2.5 w-16 rounded bg-zinc-800/70" />
+                  </div>
+                </div>
               ))}
             </div>
           ) : people.length === 0 ? (
