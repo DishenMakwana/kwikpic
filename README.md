@@ -2,7 +2,7 @@
 
 KwikPic is a privacy-first, local face search and photo organization studio built for macOS (Apple Silicon CoreML) with **Next.js 16**, **FastAPI**, **InsightFace (`antelopev2`)**, and **PostgreSQL**.
 
-Index your local photo folders (`.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.heif`), search across tens of thousands of faces in milliseconds, save people & couple/group timelines, and inspect full EXIF/GPS metadata—without uploading a single photo to the cloud.
+Index your local photo folders (`.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.heif`, `.dng`), search across tens of thousands of faces in milliseconds, save people & couple/group timelines, browse your entire synced gallery, and inspect full EXIF/GPS metadata—without uploading a single photo to the cloud.
 
 ---
 
@@ -16,15 +16,17 @@ Index your local photo folders (`.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.hei
   - Precomputed `person_photo_matches` summary table in PostgreSQL for saved people and hybrid multi-face search (combining precomputed SQL hits for saved people with live NumPy matching for unsaved faces).
   - Supports multi-face intersection (`All Faces`) and multi-occurrence collage detection.
 - **Google Photos-Style Views**
-  - **Timeline** (default): Date-grouped edge-to-edge justified rows (`ResizeObserver`) with year-aware headings, face bounding-box overlays, and `Date` / `Similarity` sorting synced to URL params.
+  - **Gallery** (`/photos`): Browse all synced database photos in a Google Photos-style justified timeline grouped by date, defaulting to newest-first (`desc`) with `Newest ↓ / Oldest ↑` sorting, a searchable custom folder filter dropdown, and infinite scroll pagination.
+  - **Timeline** (default search view): Date-grouped edge-to-edge justified rows (`ResizeObserver` + `requestAnimationFrame` with smooth tile transitions) with year-aware headings, hover match percentages in the top-right corner, face bounding-box overlays, and `Date` / `Similarity` sorting synced to URL params.
   - **Masonry** & **Grid** layouts with `Face Boxes` visibility toggle.
-  - **People & Faces** (`/people` and `/people/[id]`): Saved face-avatar grid, pin-to-top (`is_pinned`), inline rename, styled delete confirmation, **Couple / Group** creation (e.g., photos containing both Person A and Person B together), **Re-run Matching**, and `ASC`/`DESC` date sorting.
-- **Browser Camera Capture & Upload**
+  - **People & Faces** (`/people` and `/people/[id]`): 5-column saved face-avatar grid, pin-to-top (`is_pinned`), inline rename, styled delete confirmation, **Couple / Group** creation, per-person saved similarity threshold (default `0.55` Strict), **Add Reference** (multi-photo embedding averaging), **Re-run Matching**, **Face Boxes** toggle (hidden by default), and `ASC`/`DESC` date sorting.
+- **Browser Camera Capture, Upload & RAW/HEIC Conversion**
   - Upload a portrait (drag-and-drop or browse) or capture directly from your browser camera (`getUserMedia` with mirror toggle and multi-camera switching).
+  - Automatically converts `.dng` (via macOS `sips`) and `.heic`/`.heif` uploads into browser-viewable JPEGs (`POST /api/preview`) and downscales oversized uploads (`> 4 MB`) client-side before searching.
 - **Rich Lightbox & macOS Integration**
-  - Smooth zoom & cursor-centered pan (`100%–400%`), keyboard navigation, EXIF camera/lens/exposure details, clickable GPS coordinates (Google Maps), Copy Path, Download (auto-converts HEIC to JPEG), and **Open in Finder**.
+  - Smooth zoom & cursor-centered pan (`100%–400%`), keyboard navigation, EXIF camera/lens/exposure details, clickable GPS coordinates (Google Maps), Copy Path, Download (auto-converts HEIC/DNG to JPEG), and **Open in Finder**.
 - **Incremental Parallel Folder Sync**
-  - Configurable concurrency, live Server-Sent Events (SSE) progress bar, cancellation support, automatic stale-photo pruning, and `Last Synced` timestamps.
+  - Recursively scans all nested subfolders, supports configurable concurrency, live Server-Sent Events (SSE) progress bar, cancellation support, automatic stale-photo pruning, auto-extracted folder display names, and `Last Synced` timestamps.
 
 ---
 
@@ -66,7 +68,7 @@ DATABASE_URL=postgresql://postgres:your_password@127.0.0.1:5432/postgres?schema=
 DB_SCHEMA=kwikpic
 ```
 
-> **Note:** On first startup, the backend automatically creates the `kwikpic` schema, tables (`synced_folders`, `photos`, `faces`, `people`, `person_photo_matches`, `person_members`), and indexes, and downloads the InsightFace `antelopev2` model pack into `~/.insightface/models/`.
+> **Note:** On first startup, the backend automatically creates the `kwikpic` schema, tables (`synced_folders`, `photos`, `faces`, `people`, `person_references`, `person_photo_matches`, `person_members`), and indexes, and downloads the InsightFace `antelopev2` model pack into `~/.insightface/models/`.
 
 ### 2. Install Dependencies
 
@@ -117,7 +119,7 @@ kwikpic/
 │   │   ├── main.py               # FastAPI routes (index, search, people, media)
 │   │   └── services/
 │   │       ├── face_engine.py    # InsightFace + CoreML + 2x2 tiled detection + NMS
-│   │       ├── image_loader.py   # EXIF/GPS extraction, HEIC support, thumbnails, avatars
+│   │       ├── image_loader.py   # EXIF/GPS extraction, HEIC/DNG (sips) support, thumbnails, avatars
 │   │       └── indexer.py        # Parallel folder scanner + SSE + incremental precompute
 │   └── tests/
 │       └── test_api.py           # Pytest suite (temp Postgres schemas + mock engines)
@@ -125,9 +127,9 @@ kwikpic/
     ├── .env.example              # Frontend port config
     ├── .prettierrc               # Prettier formatting config
     ├── eslint.config.mjs         # ESLint config (next/core-web-vitals + typescript)
-    ├── next.config.ts            # Proxies /api/* to FastAPI backend
+    ├── next.config.ts            # Proxies /api/* to FastAPI backend (100MB limit)
     └── src/
-        ├── app/                  # Routes: /, /library, /people, /people/[id]
+        ├── app/                  # Routes: /, /photos, /library, /people, /people/[id]
         ├── components/           # UI components (ReferenceUploader, PhotoTimelineView, etc.)
         ├── lib/                  # API client & face bounding-box color palette
         └── types/                # Centralized TypeScript interfaces (components.ts, face-search.ts)
@@ -144,15 +146,18 @@ kwikpic/
 | `POST` | `/api/index` | Start incremental or forced folder indexing (`concurrency`, `force`) |
 | `POST` | `/api/index/cancel` | Cancel an active scan |
 | `GET` | `/api/index/events` | SSE stream of live indexing progress |
+| `GET` | `/api/photos` | Paginated list of all synced photos (`limit`, `offset`, `order`, `folder_id`) |
+| `POST` | `/api/preview` | Convert `.dng` / `.heic` / `.heif` upload into a browser-compatible JPEG |
 | `POST` | `/api/search` | Hybrid face search (`file`, `threshold`, `face_indices`) |
-| `GET` / `POST` | `/api/people` | List saved people or save a new person from an uploaded portrait |
+| `GET` / `POST` | `/api/people` | List saved people or save a new person with their bound `threshold` |
 | `POST` | `/api/people/group` | Create a couple/group item from 2+ saved people |
-| `GET` / `PATCH` / `DELETE` | `/api/people/{id}` | Get precomputed timeline (`threshold`, `order`), rename/pin, or delete |
-| `POST` | `/api/people/{id}/recompute` | Re-run matching across all indexed faces & persist in DB |
+| `GET` / `PATCH` / `DELETE` | `/api/people/{id}` | Get precomputed timeline (`threshold`, `order`), rename/pin/update threshold, or delete |
+| `POST` | `/api/people/{id}/references` | Add an extra reference photo, average embeddings, and recompute matches |
+| `POST` | `/api/people/{id}/recompute` | Save threshold and re-run matching across all indexed faces |
 | `GET` | `/api/people/{id}/avatar` | Serve cropped JPEG avatar |
 | `PATCH` / `DELETE` | `/api/folders/{id}` | Rename display label or delete synced folder records from DB |
 | `GET` | `/api/thumbnails/{id}` | Serve (or lazily generate) `480px` JPEG thumbnail |
-| `GET` | `/api/images/{id}` | Serve full-resolution image (HEIC converted to JPEG) |
+| `GET` | `/api/images/{id}` | Serve full-resolution image (HEIC/DNG converted to JPEG) |
 | `POST` | `/api/photos/{id}/reveal` | Reveal original file in macOS Finder |
 
 ---
