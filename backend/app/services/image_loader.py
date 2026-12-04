@@ -1,5 +1,7 @@
 import io
 import math
+import subprocess
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -303,14 +305,67 @@ def extract_photo_metadata(
     return meta
 
 
+def _decode_dng_with_sips(source: Path | bytes) -> Image.Image:
+    """Decode a .dng (RAW/ProRAW) image to an RGB PIL Image using macOS sips."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_dir = Path(tmpdir)
+        out_jpg = tmp_dir / "converted.jpg"
+        if isinstance(source, (bytes, bytearray)):
+            in_dng = tmp_dir / "input.dng"
+            in_dng.write_bytes(bytes(source))
+        else:
+            in_dng = source
+
+        proc = subprocess.run(
+            [
+                "sips",
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                "92",
+                str(in_dng),
+                "--out",
+                str(out_jpg),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not out_jpg.exists():
+            raise RuntimeError(
+                f"sips failed to decode DNG: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        decoded = Image.open(out_jpg)
+        decoded.load()
+        return decoded
+
+
+def _looks_like_dng_bytes(raw: bytes) -> bool:
+    """Heuristic check for TIFF/DNG bytes when loaded from an uploaded buffer."""
+    # DNG is TIFF-based (II*\x00 or MM\x00*) containing the DNGVersion tag (0xC612)
+    is_tiff = raw[:4] in (b"II*\x00", b"MM\x00*")
+    return is_tiff and b"\x12\xc6" in raw[:4096] or (is_tiff and b"\xc6\x12" in raw[:4096])
+
+
 def load_pil_image(source: Path | bytes) -> Image.Image:
     """Load an image from disk or bytes, preserving raw EXIF/info before RGB transpose."""
-    if isinstance(source, (bytes, bytearray)):
+    is_dng = (
+        isinstance(source, Path) and source.suffix.lower() == ".dng"
+    ) or (
+        isinstance(source, (bytes, bytearray)) and _looks_like_dng_bytes(bytes(source))
+    )
+
+    if is_dng:
+        img = _decode_dng_with_sips(source)
+        img_format = "DNG"
+    elif isinstance(source, (bytes, bytearray)):
         img = Image.open(io.BytesIO(source))
+        img_format = img.format
     else:
         img = Image.open(source)
-
-    img_format = img.format
+        img_format = img.format
     raw_info = dict(img.info)
     try:
         raw_exif = img.getexif()

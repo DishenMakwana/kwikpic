@@ -271,16 +271,15 @@ class FolderIndexer:
         faces = self.db.get_faces_for_photo_ids(photo_ids)
         if not faces:
             return
-        min_sim = float(settings.precompute_min_threshold)
         match_rows: list[tuple[int, int, int, float, list[int]]] = []
         for f in faces:
             emb = f["embedding"]
             norm = float(np.linalg.norm(emb))
             if norm > 0:
                 emb = emb / norm
-            for pid, _name, _avatar, p_vec in people:
+            for pid, _name, _avatar, p_thresh, p_vec in people:
                 sim = float(np.dot(p_vec, emb))
-                if sim >= min_sim:
+                if sim >= p_thresh:
                     match_rows.append((pid, f["photo_id"], f["face_id"], sim, f["bbox"]))
         if match_rows:
             self.db.upsert_person_matches(match_rows)

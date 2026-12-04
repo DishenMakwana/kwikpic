@@ -38,3 +38,51 @@ body {
   break-inside: avoid;
   margin-bottom: 1rem;
 }
+
+/* Custom range slider for Similarity Threshold */
+.threshold-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+}
+
+.threshold-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #34d399;
+  border: 2px solid #09090b;
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.threshold-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.25), 0 2px 8px rgba(0, 0, 0, 0.6);
+}
+
+.threshold-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #34d399;
+  border: 2px solid #09090b;
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+@keyframes photoTileIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}

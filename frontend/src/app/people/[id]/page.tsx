@@ -5,6 +5,7 @@ import {
   use,
   useCallback,
   useEffect,
+  useRef,
   useState,
   type JSX,
 } from "react";
@@ -15,6 +16,10 @@ import {
   ArrowLeft,
   ArrowUpNarrowWide,
   Check,
+  Eye,
+  EyeOff,
+  ImagePlus,
+  Loader2,
   Pencil,
   RefreshCw,
   SlidersHorizontal,
@@ -25,6 +30,7 @@ import { PhotoLightbox } from "@/components/PhotoLightbox";
 import { PhotoTimelineView } from "@/components/PhotoTimelineView";
 import { Sidebar } from "@/components/Sidebar";
 import {
+  addPersonReference,
   fetchPersonTimeline,
   fetchStats,
   personAvatarUrl,
@@ -49,13 +55,18 @@ function PersonTimelineContent({
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [person, setPerson] = useState<Person | null>(null);
   const [matches, setMatches] = useState<SearchMatch[]>([]);
-  const [threshold, setThreshold] = useState(0.4);
+  const [threshold, setThreshold] = useState<number | null>(null);
+  const [showBoxes, setShowBoxes] = useState(false);
+  const [addingReference, setAddingReference] = useState(false);
   const [loading, setLoading] = useState(true);
   const [recomputing, setRecomputing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState("");
+  const refInputRef = useRef<HTMLInputElement>(null);
+
+  const effectiveThreshold = threshold ?? 0.55;
 
   // Ensure order is visible in URL params
   useEffect(() => {
@@ -84,11 +95,14 @@ function PersonTimelineContent({
     try {
       const [statsData, timeline] = await Promise.all([
         fetchStats().catch(() => null),
-        fetchPersonTimeline(personId, threshold, sortOrder),
+        fetchPersonTimeline(personId, threshold ?? undefined, sortOrder),
       ]);
       if (statsData) setStats(statsData);
       setPerson(timeline.person);
       setMatches(timeline.matches);
+      if (threshold === null) {
+        setThreshold(timeline.threshold);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load timeline");
     } finally {
@@ -107,17 +121,43 @@ function PersonTimelineContent({
     try {
       const timeline = await recomputePersonMatches(
         personId,
-        threshold,
+        effectiveThreshold,
         sortOrder
       );
       setPerson(timeline.person);
       setMatches(timeline.matches);
+      setThreshold(timeline.threshold);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to re-run matching"
       );
     } finally {
       setRecomputing(false);
+    }
+  }
+
+  async function handleAddReference(file: File | null) {
+    if (!file || !Number.isFinite(personId) || addingReference) return;
+    setAddingReference(true);
+    setError(null);
+    try {
+      const updated = await addPersonReference(personId, file, 0);
+      setPerson(updated);
+      const timeline = await fetchPersonTimeline(
+        personId,
+        effectiveThreshold,
+        sortOrder
+      );
+      setMatches(timeline.matches);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to add reference photo"
+      );
+    } finally {
+      setAddingReference(false);
+      if (refInputRef.current) {
+        refInputRef.current.value = "";
+      }
     }
   }
 
@@ -218,56 +258,113 @@ function PersonTimelineContent({
                       {sortOrder === "desc"
                         ? "Sorted newest first"
                         : "Sorted oldest first"}
+                      {person.reference_count && person.reference_count > 1
+                        ? ` · ${person.reference_count} reference photos`
+                        : ""}
                     </p>
                   </div>
                 </>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                disabled={recomputing || loading}
-                onClick={() => void handleRecompute()}
-                title="Re-run face matching across all indexed photos and save results in database"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900/70 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 text-emerald-400 ${
-                    recomputing ? "animate-spin" : ""
-                  }`}
-                />
-                <span>{recomputing ? "Matching..." : "Re-run Matching"}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleOrder}
-                title={`Toggle date sort order (currently ${sortOrder.toUpperCase()})`}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900/70 px-3.5 py-2 text-xs font-medium text-emerald-300 transition hover:bg-zinc-800"
-              >
-                {sortOrder === "desc" ? (
-                  <ArrowDownWideNarrow className="h-3.5 w-3.5" />
-                ) : (
-                  <ArrowUpNarrowWide className="h-3.5 w-3.5" />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex flex-wrap items-center rounded-xl border border-white/[0.08] bg-zinc-900/80 p-1">
+                {person && (!person.member_ids || person.member_ids.length === 0) && (
+                  <>
+                    <input
+                      ref={refInputRef}
+                      type="file"
+                      accept="image/*,.heic,.heif,.dng"
+                      className="hidden"
+                      onChange={(e) =>
+                        void handleAddReference(e.target.files?.[0] ?? null)
+                      }
+                    />
+                    <button
+                      type="button"
+                      disabled={addingReference || loading}
+                      onClick={() => refInputRef.current?.click()}
+                      title="Add another reference portrait to average face embeddings and improve accuracy"
+                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      {addingReference ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                      ) : (
+                        <ImagePlus className="h-3.5 w-3.5 text-emerald-400" />
+                      )}
+                      <span>
+                        {addingReference ? "Adding..." : "Add Reference"}
+                      </span>
+                    </button>
+                  </>
                 )}
-                <span>{sortOrder === "desc" ? "Newest ↓" : "Oldest ↑"}</span>
-              </button>
 
-              <div className="flex items-center gap-3 rounded-xl border border-white/[0.08] bg-zinc-900/70 px-3.5 py-2">
-                <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
-                <span className="text-xs text-zinc-400">Threshold</span>
+                <button
+                  type="button"
+                  disabled={recomputing || loading}
+                  onClick={() => void handleRecompute()}
+                  title="Save current threshold and re-run face matching across all indexed photos"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-emerald-400 ${
+                      recomputing ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>{recomputing ? "Matching..." : "Re-run Matching"}</span>
+                </button>
+
+                <span className="mx-1 h-4 w-px bg-white/[0.08]" />
+
+                <button
+                  type="button"
+                  onClick={() => setShowBoxes((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition hover:bg-zinc-800 ${
+                    showBoxes ? "bg-zinc-800/80 text-zinc-100" : "text-zinc-400"
+                  }`}
+                >
+                  {showBoxes ? (
+                    <Eye className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <EyeOff className="h-3.5 w-3.5 text-zinc-500" />
+                  )}
+                  <span>{showBoxes ? "Face Boxes" : "Boxes Hidden"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleOrder}
+                  title={`Toggle date sort order (currently ${sortOrder.toUpperCase()})`}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-zinc-800"
+                >
+                  {sortOrder === "desc" ? (
+                    <ArrowDownWideNarrow className="h-3.5 w-3.5" />
+                  ) : (
+                    <ArrowUpNarrowWide className="h-3.5 w-3.5" />
+                  )}
+                  <span>{sortOrder === "desc" ? "Newest ↓" : "Oldest ↑"}</span>
+                </button>
+              </div>
+
+              <div className="inline-flex items-center gap-2.5 rounded-xl border border-white/[0.08] bg-zinc-900/80 px-3 py-1.5">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="text-xs font-medium text-zinc-400">
+                  Threshold
+                </span>
                 <input
                   type="range"
                   min="0.25"
-                  max="0.70"
+                  max="0.75"
                   step="0.02"
-                  value={threshold}
+                  value={effectiveThreshold}
                   onChange={(e) => setThreshold(parseFloat(e.target.value))}
-                  className="w-24 accent-sky-500"
+                  style={{
+                    background: `linear-gradient(to right, #10b981 0%, #34d399 ${((effectiveThreshold - 0.25) / 0.5) * 100}%, rgba(255,255,255,0.12) ${((effectiveThreshold - 0.25) / 0.5) * 100}%, rgba(255,255,255,0.12) 100%)`,
+                  }}
+                  className="threshold-slider w-24"
                 />
-                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
-                  {threshold.toFixed(2)}
+                <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
+                  {effectiveThreshold.toFixed(2)}
                 </span>
               </div>
             </div>
@@ -294,13 +391,14 @@ function PersonTimelineContent({
             </div>
           ) : matches.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-white/[0.1] bg-zinc-900/40 px-6 py-14 text-center text-xs text-zinc-400">
-              No photos matched above similarity {threshold.toFixed(2)}. Try
-              lowering the threshold slider.
+              No photos matched above similarity {effectiveThreshold.toFixed(2)}.
+              Try lowering the threshold slider or adding another reference photo.
             </div>
           ) : (
             <PhotoTimelineView
               matches={matches}
               groupByDate
+              showBoxes={showBoxes}
               onSelectMatch={(_match, idx) => setLightboxIndex(idx)}
             />
           )}

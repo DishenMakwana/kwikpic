@@ -1,7 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type JSX } from "react";
-import { motion } from "framer-motion";
+import {
+  startTransition,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import { Download, FolderOpen } from "lucide-react";
 import { fullImageUrl, revealInFinder, thumbnailUrl } from "@/lib/api";
 import { getFaceColor } from "@/lib/face-colors";
@@ -36,8 +42,8 @@ function formatDateHeading(iso: string | null): { key: string; label: string } {
 }
 
 function getDownloadFilename(filename: string): string {
-  return /\.(heic|heif)$/i.test(filename)
-    ? filename.replace(/\.(heic|heif)$/i, ".jpg")
+  return /\.(heic|heif|dng)$/i.test(filename)
+    ? filename.replace(/\.(heic|heif|dng)$/i, ".jpg")
     : filename;
 }
 
@@ -106,6 +112,7 @@ export function PhotoTimelineView({
   groupByDate = true,
   showBoxes = false,
   isMultiFace = false,
+  showSimilarity = true,
   onSelectMatch,
 }: PhotoTimelineViewProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -115,16 +122,26 @@ export function PhotoTimelineView({
     const el = containerRef.current;
     if (!el) return;
 
-    const update = () => {
-      if (el.clientWidth > 0) {
-        setContainerWidth(el.clientWidth);
-      }
-    };
-    update();
+    if (el.clientWidth > 0) {
+      setContainerWidth(el.clientWidth);
+    }
 
-    const observer = new ResizeObserver(update);
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        if (el.clientWidth > 0) {
+          startTransition(() => {
+            setContainerWidth(el.clientWidth);
+          });
+        }
+      });
+    });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
   }, []);
 
   const targetHeight = containerWidth < 640 ? 170 : 205;
@@ -157,20 +174,14 @@ export function PhotoTimelineView({
 
   return (
     <div ref={containerRef} className="space-y-7">
-      {groups.map((group, gIdx) => {
+      {groups.map((group) => {
         const rows = buildJustifiedRows(
           group.items,
           containerWidth,
           targetHeight
         );
         return (
-          <motion.section
-            key={group.key}
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.24, delay: Math.min(gIdx * 0.04, 0.24) }}
-            className="space-y-2.5"
-          >
+          <section key={group.key} className="space-y-2.5">
             {groupByDate && (
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-medium text-zinc-200">
@@ -199,14 +210,8 @@ export function PhotoTimelineView({
                           ];
 
                     return (
-                      <motion.div
+                      <div
                         key={match.photo_id}
-                        initial={{ opacity: 0, scale: 0.97 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        transition={{
-                          duration: 0.2,
-                          delay: Math.min(globalIndex * 0.012, 0.22),
-                        }}
                         onClick={() => onSelectMatch(match, globalIndex)}
                         role="button"
                         tabIndex={0}
@@ -220,7 +225,7 @@ export function PhotoTimelineView({
                           width: `${width}px`,
                           height: `${row.height}px`,
                         }}
-                        className="group relative shrink-0 cursor-pointer overflow-hidden bg-zinc-900 text-left focus:outline-none"
+                        className="group relative shrink-0 cursor-pointer overflow-hidden bg-zinc-900 text-left transition-[width,height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] animate-[photoTileIn_260ms_cubic-bezier(0.22,1,0.36,1)] focus:outline-none"
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
@@ -258,14 +263,17 @@ export function PhotoTimelineView({
                             );
                           })}
 
+                        {showSimilarity && (
+                          <span className="pointer-events-none absolute right-2.5 top-2 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 opacity-0 transition group-hover:opacity-100">
+                            {Math.round(match.similarity * 100)}%
+                          </span>
+                        )}
+
                         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 py-2 opacity-0 transition group-hover:opacity-100">
                           <span className="truncate text-[11px] font-medium text-white">
                             {match.filename}
                           </span>
                           <div className="pointer-events-auto flex shrink-0 items-center gap-1">
-                            <span className="rounded bg-emerald-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950">
-                              {Math.round(match.similarity * 100)}%
-                            </span>
                             <a
                               href={fullImageUrl(match.photo_id)}
                               download={getDownloadFilename(match.filename)}
@@ -288,13 +296,13 @@ export function PhotoTimelineView({
                             </button>
                           </div>
                         </div>
-                      </motion.div>
+                      </div>
                     );
                   })}
                 </div>
               ))}
             </div>
-          </motion.section>
+          </section>
         );
       })}
     </div>

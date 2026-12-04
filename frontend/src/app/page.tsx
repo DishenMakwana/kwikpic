@@ -29,7 +29,7 @@ function FaceSearchContent(): JSX.Element {
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [stats, setStats] = useState<LibraryStats | null>(null);
-  const [threshold, setThreshold] = useState(0.4);
+  const [threshold, setThreshold] = useState(0.55);
   const [selectedFaceIndices, setSelectedFaceIndices] = useState<number[]>([0]);
   const [detectedFaces, setDetectedFaces] = useState<ReferenceFace[]>([]);
   const [refDimensions, setRefDimensions] = useState<{
@@ -114,6 +114,17 @@ function FaceSearchContent(): JSX.Element {
     }
   }
 
+  function handleClearReference() {
+    setMatches([]);
+    setTotalIndexedFaces(0);
+    setSearchMs(null);
+    setDetectedFaces([]);
+    setRefDimensions(null);
+    setSelectedFaceIndices([0]);
+    setHasSearched(false);
+    setSearchError(null);
+  }
+
   function handleSelectMatch(match: SearchMatch, sortedList: SearchMatch[]) {
     const idx = sortedList.findIndex((m) => m.photo_id === match.photo_id);
     setLightboxList(sortedList);
@@ -128,8 +139,8 @@ function FaceSearchContent(): JSX.Element {
         stats={stats}
       />
 
-      <main className="min-w-0 flex-1 p-5 sm:p-7 lg:p-8">
-        <PageTransition className="w-full space-y-6">
+      <main className="flex min-w-0 flex-1 flex-col p-5 sm:p-7 lg:p-8">
+        <PageTransition className="flex w-full flex-1 flex-col gap-6">
           <ReferenceUploader
             threshold={threshold}
             onThresholdChange={setThreshold}
@@ -139,6 +150,7 @@ function FaceSearchContent(): JSX.Element {
             refDimensions={refDimensions}
             isSearching={isSearching}
             onSearch={handleSearch}
+            onClear={handleClearReference}
           />
 
           {searchError && (

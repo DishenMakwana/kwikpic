@@ -84,6 +84,8 @@ export interface Person {
   name: string;
   avatar_path: string | null;
   is_pinned: boolean;
+  default_threshold: number;
+  reference_count?: number;
   member_ids?: number[];
   photo_count: number;
   created_at: string;
@@ -120,4 +122,12 @@ export interface SearchResponse {
   };
   total_indexed_faces: number;
   matches: SearchMatch[];
+}
+
+export interface AllPhotosResponse {
+  photos: SearchMatch[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }

@@ -104,8 +104,8 @@ export function ResultsGrid({
   }, [sortedMatches, columnCount]);
 
   function getDownloadFilename(filename: string) {
-    return /\.(heic|heif)$/i.test(filename)
-      ? filename.replace(/\.(heic|heif)$/i, ".jpg")
+    return /\.(heic|heif|dng)$/i.test(filename)
+      ? filename.replace(/\.(heic|heif|dng)$/i, ".jpg")
       : filename;
   }
 
@@ -119,7 +119,11 @@ export function ResultsGrid({
         : "Low ↑";
 
   return (
-    <section className="flex min-h-[580px] flex-col rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 shadow-xl shadow-black/20">
+    <section
+      className={`flex flex-1 flex-col rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 shadow-xl shadow-black/20 ${
+        hasSearched || isSearching ? "min-h-[580px]" : ""
+      }`}
+    >
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
         <div>
           <h2 className="text-base font-semibold text-zinc-100">
@@ -259,7 +263,7 @@ export function ResultsGrid({
           ))}
         </div>
       ) : !hasSearched ? (
-        <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-20 text-center">
+        <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-6 text-center">
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-900 ring-1 ring-white/[0.08]">
             <ImageIcon className="h-6 w-6 text-zinc-500" />
           </div>
@@ -277,7 +281,7 @@ export function ResultsGrid({
             No matches above this threshold
           </p>
           <p className="mt-1 text-xs text-zinc-500">
-            Try switching to the Broad (0.30) preset or lowering the slider.
+            Try switching to the Balanced (0.40) preset or lowering the slider.
           </p>
         </div>
       ) : viewMode === "timeline" ? (

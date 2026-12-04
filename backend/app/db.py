@@ -119,6 +119,17 @@ class Database:
                     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     """
                 )
+                null_folders = conn.execute(
+                    "SELECT id, folder_path FROM synced_folders WHERE display_name IS NULL OR BTRIM(display_name) = ''"
+                ).fetchall()
+                for folder in null_folders:
+                    conn.execute(
+                        "UPDATE synced_folders SET display_name = %s WHERE id = %s",
+                        (
+                            self._default_folder_display_name(str(folder["folder_path"])),
+                            int(folder["id"]),
+                        ),
+                    )
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS photos (
@@ -229,6 +240,7 @@ class Database:
                         name TEXT NOT NULL,
                         avatar_path TEXT,
                         is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+                        default_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.55,
                         embedding BYTEA NOT NULL,
                         created_at TIMESTAMPTZ NOT NULL,
                         updated_at TIMESTAMPTZ NOT NULL
@@ -237,6 +249,23 @@ class Database:
                 )
                 conn.execute(
                     "ALTER TABLE people ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+                conn.execute(
+                    "ALTER TABLE people ADD COLUMN IF NOT EXISTS default_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.55"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS person_references (
+                        id SERIAL PRIMARY KEY,
+                        person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                        avatar_path TEXT,
+                        embedding BYTEA NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_person_references_person_id ON person_references(person_id)"
                 )
                 conn.execute(
                     """
@@ -271,27 +300,50 @@ class Database:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    INSERT INTO person_references (person_id, avatar_path, embedding, created_at)
+                    SELECT p.id, p.avatar_path, p.embedding, p.created_at
+                    FROM people p
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM person_references pr WHERE pr.person_id = p.id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM person_members pm WHERE pm.group_person_id = p.id
+                    )
+                    """
+                )
                 conn.execute("DROP TABLE IF EXISTS settings")
 
     @staticmethod
     def _to_iso(dt: datetime | None) -> str | None:
         return dt.isoformat() if isinstance(dt, datetime) else None
 
+    @staticmethod
+    def _default_folder_display_name(folder_path: str) -> str:
+        cleaned = folder_path.rstrip("/\\")
+        if not cleaned:
+            return folder_path
+        name = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        return name or folder_path
+
     def get_or_create_synced_folder(
         self, folder_path: str, now: datetime | None = None
     ) -> int:
         ts = now or datetime.now(timezone.utc)
+        default_name = self._default_folder_display_name(folder_path)
         with self._connect() as conn:
             row = conn.execute(
                 """
-                INSERT INTO synced_folders (folder_path, last_synced_at, created_at, updated_at)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO synced_folders (folder_path, display_name, last_synced_at, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (folder_path) DO UPDATE SET
+                    display_name = COALESCE(NULLIF(BTRIM(synced_folders.display_name), ''), excluded.display_name),
                     last_synced_at = excluded.last_synced_at,
                     updated_at = excluded.updated_at
                 RETURNING id
                 """,
-                (folder_path, ts, ts, ts),
+                (folder_path, default_name, ts, ts, ts),
             ).fetchone()
             return int(row["id"])
 
@@ -731,27 +783,90 @@ class Database:
         name: str,
         embedding: np.ndarray,
         avatar_path: str | None = None,
+        default_threshold: float = 0.55,
     ) -> dict:
         now = datetime.now(timezone.utc)
-        emb_bytes = embedding.astype(np.float32).tobytes()
+        vec = embedding.astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec = vec / norm
+        emb_bytes = vec.tobytes()
+        thresh = max(0.20, min(0.80, float(default_threshold)))
         with self._connect() as conn:
             row = conn.execute(
                 """
-                INSERT INTO people (name, avatar_path, is_pinned, embedding, created_at, updated_at)
-                VALUES (%s, %s, FALSE, %s, %s, %s)
-                RETURNING id, name, avatar_path, is_pinned, created_at, updated_at
+                INSERT INTO people (name, avatar_path, is_pinned, default_threshold, embedding, created_at, updated_at)
+                VALUES (%s, %s, FALSE, %s, %s, %s, %s)
+                RETURNING id, name, avatar_path, is_pinned, default_threshold, created_at, updated_at
                 """,
-                (name.strip(), avatar_path, emb_bytes, now, now),
+                (name.strip(), avatar_path, thresh, emb_bytes, now, now),
             ).fetchone()
+            pid = int(row["id"])
+            conn.execute(
+                """
+                INSERT INTO person_references (person_id, avatar_path, embedding, created_at)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (pid, avatar_path, emb_bytes, now),
+            )
         return {
-            "id": int(row["id"]),
+            "id": pid,
             "name": str(row["name"]),
             "avatar_path": row["avatar_path"],
             "is_pinned": bool(row["is_pinned"]),
+            "default_threshold": float(row["default_threshold"]),
+            "reference_count": 1,
             "photo_count": 0,
             "created_at": self._to_iso(row["created_at"]),
             "updated_at": self._to_iso(row["updated_at"]),
         }
+
+    def add_person_reference(
+        self,
+        person_id: int,
+        embedding: np.ndarray,
+        avatar_path: str | None = None,
+    ) -> tuple[np.ndarray, int] | None:
+        """Add a reference embedding for a person and recompute their normalized average embedding."""
+        now = datetime.now(timezone.utc)
+        vec = embedding.astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec = vec / norm
+        emb_bytes = vec.tobytes()
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT id FROM people WHERE id = %s", (person_id,)
+            ).fetchone()
+            if not exists:
+                return None
+            conn.execute(
+                """
+                INSERT INTO person_references (person_id, avatar_path, embedding, created_at)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (person_id, avatar_path, emb_bytes, now),
+            )
+            ref_rows = conn.execute(
+                "SELECT embedding FROM person_references WHERE person_id = %s ORDER BY id ASC",
+                (person_id,),
+            ).fetchall()
+            vecs = []
+            for rr in ref_rows:
+                rv = np.frombuffer(bytes(rr["embedding"]), dtype=np.float32).copy()
+                rn = float(np.linalg.norm(rv))
+                if rn > 0:
+                    rv = rv / rn
+                vecs.append(rv)
+            mean_vec = np.mean(np.vstack(vecs), axis=0).astype(np.float32)
+            mean_norm = float(np.linalg.norm(mean_vec))
+            if mean_norm > 0:
+                mean_vec = mean_vec / mean_norm
+            conn.execute(
+                "UPDATE people SET embedding = %s, updated_at = %s WHERE id = %s",
+                (mean_vec.tobytes(), now, person_id),
+            )
+            return mean_vec, len(vecs)
 
     def update_person_avatar(self, person_id: int, avatar_path: str) -> None:
         now = datetime.now(timezone.utc)
@@ -848,24 +963,45 @@ class Database:
             ).fetchone()
         return int(row["cnt"] or 0) if row else 0
 
-    def list_people(self, min_similarity: float = 0.40) -> list[dict]:
+    def list_people(self, min_similarity: float | None = None) -> list[dict]:
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    pe.id,
-                    pe.name,
-                    pe.avatar_path,
-                    pe.is_pinned,
-                    pe.created_at,
-                    pe.updated_at,
-                    COUNT(DISTINCT CASE WHEN m.similarity >= %s THEN m.photo_id END) AS photo_count
-                FROM people pe
-                LEFT JOIN person_photo_matches m ON m.person_id = pe.id
-                GROUP BY pe.id
-                """,
-                (float(min_similarity),),
-            ).fetchall()
+            if min_similarity is None:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        pe.id,
+                        pe.name,
+                        pe.avatar_path,
+                        pe.is_pinned,
+                        pe.default_threshold,
+                        pe.created_at,
+                        pe.updated_at,
+                        COUNT(DISTINCT CASE WHEN m.similarity >= pe.default_threshold THEN m.photo_id END) AS photo_count,
+                        (SELECT COUNT(*)::INTEGER FROM person_references pr WHERE pr.person_id = pe.id) AS reference_count
+                    FROM people pe
+                    LEFT JOIN person_photo_matches m ON m.person_id = pe.id
+                    GROUP BY pe.id
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        pe.id,
+                        pe.name,
+                        pe.avatar_path,
+                        pe.is_pinned,
+                        pe.default_threshold,
+                        pe.created_at,
+                        pe.updated_at,
+                        COUNT(DISTINCT CASE WHEN m.similarity >= %s THEN m.photo_id END) AS photo_count,
+                        (SELECT COUNT(*)::INTEGER FROM person_references pr WHERE pr.person_id = pe.id) AS reference_count
+                    FROM people pe
+                    LEFT JOIN person_photo_matches m ON m.person_id = pe.id
+                    GROUP BY pe.id
+                    """,
+                    (float(min_similarity),),
+                ).fetchall()
             member_rows = conn.execute(
                 "SELECT group_person_id, member_person_id FROM person_members ORDER BY member_person_id ASC"
             ).fetchall()
@@ -880,8 +1016,10 @@ class Database:
         for r in rows:
             pid = int(r["id"])
             m_ids = members_by_group.get(pid, [])
+            person_thresh = float(r["default_threshold"] or 0.55)
+            eff_thresh = float(min_similarity) if min_similarity is not None else person_thresh
             count = (
-                self._count_group_photos(m_ids, min_similarity)
+                self._count_group_photos(m_ids, eff_thresh)
                 if m_ids
                 else int(r["photo_count"] or 0)
             )
@@ -891,6 +1029,8 @@ class Database:
                     "name": str(r["name"]),
                     "avatar_path": r["avatar_path"],
                     "is_pinned": bool(r["is_pinned"]),
+                    "default_threshold": person_thresh,
+                    "reference_count": int(r["reference_count"] or 0),
                     "member_ids": m_ids,
                     "photo_count": count,
                     "created_at": self._to_iso(r["created_at"]),
@@ -907,30 +1047,55 @@ class Database:
         )
         return people
 
-    def get_person(self, person_id: int, min_similarity: float = 0.40) -> dict | None:
+    def get_person(self, person_id: int, min_similarity: float | None = None) -> dict | None:
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    pe.id,
-                    pe.name,
-                    pe.avatar_path,
-                    pe.is_pinned,
-                    pe.created_at,
-                    pe.updated_at,
-                    COUNT(DISTINCT CASE WHEN m.similarity >= %s THEN m.photo_id END) AS photo_count
-                FROM people pe
-                LEFT JOIN person_photo_matches m ON m.person_id = pe.id
-                WHERE pe.id = %s
-                GROUP BY pe.id
-                """,
-                (float(min_similarity), person_id),
-            ).fetchone()
+            if min_similarity is None:
+                row = conn.execute(
+                    """
+                    SELECT
+                        pe.id,
+                        pe.name,
+                        pe.avatar_path,
+                        pe.is_pinned,
+                        pe.default_threshold,
+                        pe.created_at,
+                        pe.updated_at,
+                        COUNT(DISTINCT CASE WHEN m.similarity >= pe.default_threshold THEN m.photo_id END) AS photo_count,
+                        (SELECT COUNT(*)::INTEGER FROM person_references pr WHERE pr.person_id = pe.id) AS reference_count
+                    FROM people pe
+                    LEFT JOIN person_photo_matches m ON m.person_id = pe.id
+                    WHERE pe.id = %s
+                    GROUP BY pe.id
+                    """,
+                    (person_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT
+                        pe.id,
+                        pe.name,
+                        pe.avatar_path,
+                        pe.is_pinned,
+                        pe.default_threshold,
+                        pe.created_at,
+                        pe.updated_at,
+                        COUNT(DISTINCT CASE WHEN m.similarity >= %s THEN m.photo_id END) AS photo_count,
+                        (SELECT COUNT(*)::INTEGER FROM person_references pr WHERE pr.person_id = pe.id) AS reference_count
+                    FROM people pe
+                    LEFT JOIN person_photo_matches m ON m.person_id = pe.id
+                    WHERE pe.id = %s
+                    GROUP BY pe.id
+                    """,
+                    (float(min_similarity), person_id),
+                ).fetchone()
         if not row:
             return None
         m_ids = self.get_group_member_ids(person_id)
+        person_thresh = float(row["default_threshold"] or 0.55)
+        eff_thresh = float(min_similarity) if min_similarity is not None else person_thresh
         count = (
-            self._count_group_photos(m_ids, min_similarity)
+            self._count_group_photos(m_ids, eff_thresh)
             if m_ids
             else int(row["photo_count"] or 0)
         )
@@ -939,6 +1104,8 @@ class Database:
             "name": str(row["name"]),
             "avatar_path": row["avatar_path"],
             "is_pinned": bool(row["is_pinned"]),
+            "default_threshold": person_thresh,
+            "reference_count": int(row["reference_count"] or 0),
             "member_ids": m_ids,
             "photo_count": count,
             "created_at": self._to_iso(row["created_at"]),
@@ -950,6 +1117,7 @@ class Database:
         person_id: int,
         name: str | None = None,
         is_pinned: bool | None = None,
+        default_threshold: float | None = None,
     ) -> dict | None:
         updates: list[str] = []
         params: list = []
@@ -959,6 +1127,9 @@ class Database:
         if is_pinned is not None:
             updates.append("is_pinned = %s")
             params.append(bool(is_pinned))
+        if default_threshold is not None:
+            updates.append("default_threshold = %s")
+            params.append(max(0.20, min(0.80, float(default_threshold))))
         if not updates:
             return self.get_person(person_id)
         now = datetime.now(timezone.utc)
@@ -989,11 +1160,11 @@ class Database:
             return None
         return {"id": int(row["id"]), "avatar_path": row["avatar_path"]}
 
-    def load_people_embeddings(self) -> list[tuple[int, str, str | None, np.ndarray]]:
+    def load_people_embeddings(self) -> list[tuple[int, str, str | None, float, np.ndarray]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, name, avatar_path, embedding
+                SELECT id, name, avatar_path, default_threshold, embedding
                 FROM people
                 WHERE NOT EXISTS (
                     SELECT 1 FROM person_members pm WHERE pm.group_person_id = people.id
@@ -1001,13 +1172,21 @@ class Database:
                 ORDER BY id ASC
                 """
             ).fetchall()
-        result: list[tuple[int, str, str | None, np.ndarray]] = []
+        result: list[tuple[int, str, str | None, float, np.ndarray]] = []
         for r in rows:
             vec = np.frombuffer(bytes(r["embedding"]), dtype=np.float32).copy()
             norm = float(np.linalg.norm(vec))
             if norm > 0:
                 vec = vec / norm
-            result.append((int(r["id"]), str(r["name"]), r["avatar_path"], vec))
+            result.append(
+                (
+                    int(r["id"]),
+                    str(r["name"]),
+                    r["avatar_path"],
+                    float(r["default_threshold"] or 0.55),
+                    vec,
+                )
+            )
         return result
 
     def find_matching_saved_person(
@@ -1024,7 +1203,7 @@ class Database:
             q = q / q_norm
         best: dict | None = None
         best_sim = -1.0
-        for pid, name, avatar_path, vec in people:
+        for pid, name, avatar_path, _thresh, vec in people:
             sim = float(np.dot(vec, q))
             if sim >= identity_threshold and sim > best_sim:
                 best_sim = sim
@@ -1349,3 +1528,114 @@ class Database:
                 }
             )
         return out
+
+    def list_photos(
+        self,
+        limit: int = 200,
+        offset: int = 0,
+        order: str = "desc",
+        folder_id: int | None = None,
+    ) -> dict:
+        """Return paginated synced photos sorted by taken_at (default DESC)."""
+        order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
+        where_clause = "WHERE folder_id = %s" if folder_id is not None else ""
+        count_params: tuple = (folder_id,) if folder_id is not None else ()
+        query_params: tuple = (
+            (folder_id, limit, offset) if folder_id is not None else (limit, offset)
+        )
+
+        with self._connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*)::INTEGER AS total FROM photos {where_clause}",
+                count_params,
+            ).fetchone()
+            total = int(total_row["total"]) if total_row else 0
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    id AS photo_id,
+                    path,
+                    filename,
+                    width,
+                    height,
+                    taken_at,
+                    file_size,
+                    camera_make,
+                    camera_model,
+                    format,
+                    lens_make,
+                    lens_model,
+                    focal_length,
+                    focal_length_35mm,
+                    f_number,
+                    exposure_time,
+                    iso,
+                    flash,
+                    white_balance,
+                    gps_latitude,
+                    gps_longitude,
+                    gps_altitude,
+                    offset_time,
+                    software,
+                    artist,
+                    copyright,
+                    description,
+                    color_space,
+                    dpi_x,
+                    dpi_y,
+                    orientation
+                FROM photos
+                {where_clause}
+                ORDER BY taken_at {order_dir} NULLS LAST, id {order_dir}
+                LIMIT %s OFFSET %s
+                """,
+                query_params,
+            ).fetchall()
+
+        photos = [
+            {
+                "photo_id": int(r["photo_id"]),
+                "path": str(r["path"]),
+                "filename": str(r["filename"]),
+                "width": int(r["width"]),
+                "height": int(r["height"]),
+                "taken_at": self._to_iso(r["taken_at"]),
+                "file_size": int(r["file_size"] or 0),
+                "camera_make": r["camera_make"],
+                "camera_model": r["camera_model"],
+                "format": r["format"],
+                "lens_make": r["lens_make"],
+                "lens_model": r["lens_model"],
+                "focal_length": r["focal_length"],
+                "focal_length_35mm": r["focal_length_35mm"],
+                "f_number": r["f_number"],
+                "exposure_time": r["exposure_time"],
+                "iso": r["iso"],
+                "flash": r["flash"],
+                "white_balance": r["white_balance"],
+                "gps_latitude": r["gps_latitude"],
+                "gps_longitude": r["gps_longitude"],
+                "gps_altitude": r["gps_altitude"],
+                "offset_time": r["offset_time"],
+                "software": r["software"],
+                "artist": r["artist"],
+                "copyright": r["copyright"],
+                "description": r["description"],
+                "color_space": r["color_space"],
+                "dpi_x": r["dpi_x"],
+                "dpi_y": r["dpi_y"],
+                "orientation": r["orientation"],
+                "bbox": [0, 0, 0, 0],
+                "similarity": 0.0,
+            }
+            for r in rows
+        ]
+
+        return {
+            "photos": photos,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(photos)) < total,
+        }

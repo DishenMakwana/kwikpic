@@ -1,4 +1,5 @@
 import type {
+  AllPhotosResponse,
   LibraryStats,
   Person,
   PersonTimelineResponse,
@@ -46,14 +47,115 @@ export async function cancelFolderScan(): Promise<ScanProgress> {
   return res.json();
 }
 
+const MAX_REFERENCE_BYTES = 4 * 1024 * 1024;
+const MAX_REFERENCE_DIMENSION = 2400;
+
+async function decodeImageSource(
+  file: File
+): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    return {
+      source: bitmap,
+      width: bitmap.width,
+      height: bitmap.height,
+      close: () => bitmap.close(),
+    };
+  } catch {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Image decode failed"));
+        el.src = url;
+      });
+      return {
+        source: img,
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        close: () => URL.revokeObjectURL(url),
+      };
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      throw err;
+    }
+  }
+}
+
+async function prepareReferenceImageFile(file: File): Promise<File> {
+  if (typeof window === "undefined" || file.size <= MAX_REFERENCE_BYTES) {
+    return file;
+  }
+
+  try {
+    const decoded = await decodeImageSource(file);
+    try {
+      const longestSide = Math.max(decoded.width, decoded.height);
+      const scale =
+        longestSide > MAX_REFERENCE_DIMENSION
+          ? MAX_REFERENCE_DIMENSION / longestSide
+          : 1;
+      const targetW = Math.max(1, Math.round(decoded.width * scale));
+      const targetH = Math.max(1, Math.round(decoded.height * scale));
+
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return file;
+
+      ctx.drawImage(decoded.source, 0, 0, targetW, targetH);
+
+      const toJpegBlob = (quality: number) =>
+        new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", quality)
+        );
+
+      let blob = await toJpegBlob(0.9);
+      if (blob && blob.size > MAX_REFERENCE_BYTES) {
+        blob = await toJpegBlob(0.8);
+      }
+      if (!blob || blob.size >= file.size) {
+        return file;
+      }
+
+      const baseName = file.name.replace(/\.[^/.]+$/, "") || "reference";
+      return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+    } finally {
+      decoded.close();
+    }
+  } catch {
+    // Fallback to original file if browser cannot decode format (e.g. DNG/HEIC in Chrome)
+    return file;
+  }
+}
+
+export async function convertToBrowserImage(file: File): Promise<File> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/preview", {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to convert image format");
+  }
+  const blob = await res.blob();
+  const baseName = file.name.replace(/\.[^/.]+$/, "") || "reference";
+  return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+}
+
 export async function searchByFace(
   file: File,
   threshold: number,
   faceIndices: number[]
 ): Promise<SearchResponse> {
   const normalized = faceIndices.length > 0 ? faceIndices : [0];
+  const uploadFile = await prepareReferenceImageFile(file);
   const form = new FormData();
-  form.append("file", file);
+  form.append("file", uploadFile);
   form.append("threshold", String(threshold));
   form.append("face_index", String(normalized[0]));
   form.append("face_indices", normalized.join(","));
@@ -112,8 +214,10 @@ export async function deleteSyncedFolder(folderId: number): Promise<void> {
   }
 }
 
-export async function fetchPeople(threshold = 0.4): Promise<Person[]> {
-  const res = await fetch(`/api/people?threshold=${threshold}`, {
+export async function fetchPeople(threshold?: number): Promise<Person[]> {
+  const qs =
+    typeof threshold === "number" ? `?threshold=${threshold}` : "";
+  const res = await fetch(`/api/people${qs}`, {
     cache: "no-store",
   });
   if (!res.ok) {
@@ -126,12 +230,15 @@ export async function fetchPeople(threshold = 0.4): Promise<Person[]> {
 export async function createPerson(
   file: File,
   name: string,
-  faceIndex = 0
+  faceIndex = 0,
+  threshold = 0.55
 ): Promise<Person> {
+  const uploadFile = await prepareReferenceImageFile(file);
   const form = new FormData();
-  form.append("file", file);
+  form.append("file", uploadFile);
   form.append("name", name.trim());
   form.append("face_index", String(faceIndex));
+  form.append("threshold", String(threshold));
   const res = await fetch("/api/people", {
     method: "POST",
     body: form,
@@ -161,11 +268,15 @@ export async function createGroupPerson(
 
 export async function fetchPersonTimeline(
   personId: number,
-  threshold = 0.4,
+  threshold?: number,
   order: "asc" | "desc" = "desc"
 ): Promise<PersonTimelineResponse> {
+  const params = new URLSearchParams({ order });
+  if (typeof threshold === "number") {
+    params.set("threshold", String(threshold));
+  }
   const res = await fetch(
-    `/api/people/${personId}?threshold=${threshold}&order=${order}`,
+    `/api/people/${personId}?${params.toString()}`,
     {
       cache: "no-store",
     }
@@ -179,11 +290,15 @@ export async function fetchPersonTimeline(
 
 export async function recomputePersonMatches(
   personId: number,
-  threshold = 0.4,
+  threshold?: number,
   order: "asc" | "desc" = "desc"
 ): Promise<PersonTimelineResponse> {
+  const params = new URLSearchParams({ order });
+  if (typeof threshold === "number") {
+    params.set("threshold", String(threshold));
+  }
   const res = await fetch(
-    `/api/people/${personId}/recompute?threshold=${threshold}&order=${order}`,
+    `/api/people/${personId}/recompute?${params.toString()}`,
     {
       method: "POST",
     }
@@ -191,6 +306,26 @@ export async function recomputePersonMatches(
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to re-run matching");
+  }
+  return res.json();
+}
+
+export async function addPersonReference(
+  personId: number,
+  file: File,
+  faceIndex = 0
+): Promise<Person> {
+  const uploadFile = await prepareReferenceImageFile(file);
+  const form = new FormData();
+  form.append("file", uploadFile);
+  form.append("face_index", String(faceIndex));
+  const res = await fetch(`/api/people/${personId}/references`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to add reference photo");
   }
   return res.json();
 }
@@ -239,4 +374,33 @@ export async function deletePerson(personId: number): Promise<void> {
 
 export function personAvatarUrl(personId: number): string {
   return `/api/people/${personId}/avatar`;
+}
+
+export async function fetchAllPhotos({
+  limit = 200,
+  offset = 0,
+  order = "desc",
+  folderId = null,
+}: {
+  limit?: number;
+  offset?: number;
+  order?: "asc" | "desc";
+  folderId?: number | null;
+} = {}): Promise<AllPhotosResponse> {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+    order,
+  });
+  if (folderId !== null) {
+    params.set("folder_id", String(folderId));
+  }
+  const res = await fetch(`/api/photos?${params.toString()}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to load synced photos");
+  }
+  return res.json();
 }

@@ -698,3 +698,165 @@ def test_tiled_detection_deduplication() -> None:
     assert len(faces) == 2
     assert faces[0].det_score == 0.95
     assert faces[1].det_score == 0.42
+
+
+def test_list_all_photos_pagination_and_order(tmp_path: Path, test_schema: str) -> None:
+    photos_dir_a = tmp_path / "photos_a"
+    photos_dir_b = tmp_path / "photos_b"
+    photos_dir_a.mkdir()
+    photos_dir_b.mkdir()
+    _make_png(photos_dir_a / "p1.png", (230, 20, 20))
+    _make_png(photos_dir_a / "p2.png", (20, 230, 20))
+    _make_png(photos_dir_b / "p3.png", (20, 20, 230))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        for d in (photos_dir_a, photos_dir_b):
+            client.post("/api/index", json={"folder_path": str(d)})
+            for _ in range(100):
+                if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                    break
+                time.sleep(0.05)
+
+        # Default desc order, paginated limit=2
+        page1 = client.get("/api/photos?limit=2&offset=0").json()
+        assert page1["total"] == 3
+        assert page1["limit"] == 2
+        assert page1["offset"] == 0
+        assert page1["has_more"] is True
+        assert len(page1["photos"]) == 2
+
+        page2 = client.get("/api/photos?limit=2&offset=2").json()
+        assert page2["total"] == 3
+        assert page2["has_more"] is False
+        assert len(page2["photos"]) == 1
+
+        # Ascending order reverses the descending list
+        asc_all = client.get("/api/photos?limit=10&order=asc").json()
+        desc_ids = [p["photo_id"] for p in page1["photos"] + page2["photos"]]
+        asc_ids = [p["photo_id"] for p in asc_all["photos"]]
+        assert asc_ids == list(reversed(desc_ids))
+
+        # Folder filter
+        folders = client.get("/api/stats").json()["synced_folders"]
+        folder_b = next(f for f in folders if f["folder_path"] == str(photos_dir_b))
+        filtered = client.get(f"/api/photos?folder_id={folder_b['id']}").json()
+        assert filtered["total"] == 1
+        assert filtered["photos"][0]["filename"] == "p3.png"
+
+
+def test_synced_folder_default_display_name_and_backfill(
+    tmp_path: Path, test_schema: str
+) -> None:
+    from app.config import settings
+    from app.db import Database
+
+    photos_dir = tmp_path / "WaterPark"
+    photos_dir.mkdir()
+    _make_png(photos_dir / "p1.png", (230, 20, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        folders = client.get("/api/stats").json()["synced_folders"]
+        assert len(folders) == 1
+        folder_id = folders[0]["id"]
+        assert folders[0]["display_name"] == "WaterPark"
+
+        # Rename to a custom name and re-sync: custom name must be preserved
+        client.patch(f"/api/folders/{folder_id}", json={"display_name": "Summer Trip"})
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+        folders = client.get("/api/stats").json()["synced_folders"]
+        assert folders[0]["display_name"] == "Summer Trip"
+
+    # Simulate legacy NULL row and verify Database._init_schema backfills it
+    db = Database(settings.database_url, schema=test_schema)
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO synced_folders (folder_path, display_name) VALUES (%s, NULL)",
+            ("/Users/dishen/Documents/personal/Photos/VVP Rashutsav",),
+        )
+        conn.execute(
+            "INSERT INTO synced_folders (folder_path, display_name) VALUES (%s, '')",
+            (r"C:\Photos\Engagement Photo\\",),
+        )
+    db.close()
+
+    reinit_db = Database(settings.database_url, schema=test_schema)
+    try:
+        names_by_path = {
+            f["folder_path"]: f["display_name"]
+            for f in reinit_db.get_synced_folders()
+        }
+        assert (
+            names_by_path["/Users/dishen/Documents/personal/Photos/VVP Rashutsav"]
+            == "VVP Rashutsav"
+        )
+        assert names_by_path[r"C:\Photos\Engagement Photo\\"] == "Engagement Photo"
+        assert names_by_path[str(photos_dir)] == "Summer Trip"
+    finally:
+        reinit_db.close()
+
+
+def test_person_saved_threshold_and_multi_reference(
+    tmp_path: Path, test_schema: str
+) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    _make_png(photos_dir / "exact.png", (230, 20, 20))
+    _make_png(photos_dir / "other.png", (20, 20, 230))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        created = client.post(
+            "/api/people",
+            files={"file": ("ref.png", _png_bytes((235, 15, 15)), "image/png")},
+            data={"name": "Dishen", "face_index": "0", "threshold": "0.55"},
+        )
+        assert created.status_code == 200
+        person = created.json()
+        assert person["default_threshold"] == 0.55
+        assert person["reference_count"] == 1
+        assert person["photo_count"] == 1
+
+        # Default GET /api/people/{id} returns saved threshold (0.55)
+        timeline = client.get(f"/api/people/{person['id']}").json()
+        assert timeline["threshold"] == 0.55
+        assert [m["filename"] for m in timeline["matches"]] == ["exact.png"]
+
+        # Adding a second reference photo increments reference_count and recomputes
+        ref2 = client.post(
+            f"/api/people/{person['id']}/references",
+            files={"file": ("ref2.png", _png_bytes((232, 18, 18)), "image/png")},
+            data={"face_index": "0"},
+        )
+        assert ref2.status_code == 200
+        assert ref2.json()["reference_count"] == 2
+        assert ref2.json()["default_threshold"] == 0.55

@@ -63,6 +63,7 @@ export interface PhotoLightboxProps {
   matches: SearchMatch[];
   activeIndex: number | null;
   onSelectIndex: (index: number | null) => void;
+  showSimilarity?: boolean;
 }
 
 export interface PhotoTimelineViewProps {
@@ -70,6 +71,7 @@ export interface PhotoTimelineViewProps {
   groupByDate?: boolean;
   showBoxes?: boolean;
   isMultiFace?: boolean;
+  showSimilarity?: boolean;
   onSelectMatch: (match: SearchMatch, globalIndex: number) => void;
 }
 
@@ -82,6 +84,7 @@ export interface ReferenceUploaderProps {
   refDimensions: { width: number; height: number } | null;
   isSearching: boolean;
   onSearch: (file: File, faceIndices: number[], threshold: number) => void;
+  onClear?: () => void;
 }
 
 export interface ResultsGridProps {

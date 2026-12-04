@@ -24,6 +24,7 @@ export function PhotoLightbox({
   matches,
   activeIndex,
   onSelectIndex,
+  showSimilarity = true,
 }: PhotoLightboxProps): JSX.Element | null {
   const [copied, setCopied] = useState(false);
   const [openingFinder, setOpeningFinder] = useState(false);
@@ -257,8 +258,8 @@ export function PhotoLightbox({
     };
   }
 
-  const downloadFilename = /\.(heic|heif)$/i.test(match.filename)
-    ? match.filename.replace(/\.(heic|heif)$/i, ".jpg")
+  const downloadFilename = /\.(heic|heif|dng)$/i.test(match.filename)
+    ? match.filename.replace(/\.(heic|heif|dng)$/i, ".jpg")
     : match.filename;
 
   const formattedDate = match.taken_at
@@ -351,10 +352,12 @@ export function PhotoLightbox({
         </span>
 
         <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
-          <span className="hidden rounded-full border border-emerald-500/35 bg-emerald-950/70 px-3 py-1.5 font-mono text-[11px] font-medium text-emerald-300 backdrop-blur-md sm:inline-flex">
-            {(match.similarity * 100).toFixed(1)}% match ·{" "}
-            {match.similarity.toFixed(3)}
-          </span>
+          {showSimilarity && (
+            <span className="hidden rounded-full border border-emerald-500/35 bg-emerald-950/70 px-3 py-1.5 font-mono text-[11px] font-medium text-emerald-300 backdrop-blur-md sm:inline-flex">
+              {(match.similarity * 100).toFixed(1)}% match ·{" "}
+              {match.similarity.toFixed(3)}
+            </span>
+          )}
           <button
             type="button"
             onClick={handleOpenInFinder}

@@ -8,8 +8,9 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import ImageOps
@@ -42,6 +43,7 @@ class FolderRenameRequest(BaseModel):
 class PersonUpdateRequest(BaseModel):
     name: str | None = None
     is_pinned: bool | None = None
+    default_threshold: float | None = Field(default=None, ge=0.2, le=0.8)
 
 
 class PersonGroupCreateRequest(BaseModel):
@@ -416,6 +418,20 @@ def create_app(
             "matches": matches,
         }
 
+    @app.get("/api/photos")
+    def list_all_photos(
+        limit: int = Query(default=200, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+        order: Literal["asc", "desc"] = Query(default="desc"),
+        folder_id: int | None = Query(default=None),
+    ) -> dict:
+        return db.list_photos(
+            limit=limit,
+            offset=offset,
+            order=order,
+            folder_id=folder_id,
+        )
+
     @app.get("/api/thumbnails/{photo_id}")
     def get_thumbnail(photo_id: int):
         photo = db.get_photo(photo_id)
@@ -443,7 +459,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Original photo missing on disk.")
 
         ext = src.suffix.lower()
-        if ext in (".heic", ".heif"):
+        if ext in (".heic", ".heif", ".dng"):
             pil_img = load_pil_image(src)
             return Response(content=encode_jpeg_bytes(pil_img), media_type="image/jpeg")
 
@@ -454,6 +470,25 @@ def create_app(
             ".webp": "image/webp",
         }
         return FileResponse(src, media_type=media_types.get(ext, "application/octet-stream"))
+
+    @app.post("/api/preview")
+    async def convert_preview_image(file: UploadFile = File(...)) -> Response:
+        """Convert RAW/HEIC/DNG uploads into a browser-compatible JPEG."""
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty image upload.")
+        try:
+            pil_img = await asyncio.to_thread(load_pil_image, raw)
+            if max(pil_img.size) > 2048:
+                await asyncio.to_thread(pil_img.thumbnail, (2048, 2048))
+            jpeg_bytes = await asyncio.to_thread(encode_jpeg_bytes, pil_img, 92)
+        except Exception as exc:
+            detail_msg = str(exc) or type(exc).__name__
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported or corrupt image: {detail_msg}",
+            ) from exc
+        return Response(content=jpeg_bytes, media_type="image/jpeg")
 
     @app.post("/api/photos/{photo_id}/reveal")
     def reveal_in_finder(photo_id: int) -> dict:
@@ -476,7 +511,7 @@ def create_app(
         return {"status": "ok", "path": str(src)}
 
     @app.get("/api/people")
-    def list_people(threshold: float = settings.default_threshold) -> dict:
+    def list_people(threshold: float | None = None) -> dict:
         return {"people": db.list_people(min_similarity=threshold)}
 
     @app.post("/api/people")
@@ -484,10 +519,13 @@ def create_app(
         file: UploadFile = File(...),
         name: str = Form(...),
         face_index: int = Form(0),
+        threshold: float = Form(0.55),
     ) -> dict:
         clean_name = name.strip()
         if not clean_name:
             raise HTTPException(status_code=400, detail="Person name is required.")
+
+        clamped_threshold = max(0.20, min(0.80, float(threshold)))
 
         raw = await file.read()
         if not raw:
@@ -508,27 +546,32 @@ def create_app(
         idx = max(0, min(face_index, len(ref_faces) - 1))
         target_face = ref_faces[idx]
 
-        person = await asyncio.to_thread(db.create_person, clean_name, target_face.embedding)
+        person = await asyncio.to_thread(
+            db.create_person,
+            clean_name,
+            target_face.embedding,
+            None,
+            clamped_threshold,
+        )
         person_id = person["id"]
 
         avatar_file = resolved_people_dir / f"{person_id}.jpg"
         await asyncio.to_thread(save_face_avatar, pil_img, target_face.bbox, avatar_file)
         await asyncio.to_thread(db.update_person_avatar, person_id, str(avatar_file))
 
-        # Precompute matches against all currently indexed faces
+        # Precompute matches against all currently indexed faces using the person's threshold
         records, matrix = await asyncio.to_thread(db.load_all_face_records)
         if records:
             sims = face_engine.cosine_similarities(target_face.embedding, matrix)
-            min_sim = float(settings.precompute_min_threshold)
             match_rows = [
                 (person_id, rec["photo_id"], rec["face_id"], float(sim), rec["bbox"])
                 for rec, sim in zip(records, sims.tolist())
-                if sim >= min_sim
+                if sim >= clamped_threshold
             ]
             if match_rows:
                 await asyncio.to_thread(db.upsert_person_matches, match_rows)
 
-        updated = await asyncio.to_thread(db.get_person, person_id, settings.default_threshold)
+        updated = await asyncio.to_thread(db.get_person, person_id, clamped_threshold)
         return updated or person
 
     @app.post("/api/people/group")
@@ -559,56 +602,73 @@ def create_app(
     @app.get("/api/people/{person_id}")
     def get_person_timeline(
         person_id: int,
-        threshold: float = settings.default_threshold,
+        threshold: float | None = None,
         order: str = "desc",
     ) -> dict:
         person = db.get_person(person_id, min_similarity=threshold)
         if not person:
             raise HTTPException(status_code=404, detail="Person not found.")
+        effective_threshold = (
+            float(threshold)
+            if threshold is not None
+            else float(person.get("default_threshold", 0.55))
+        )
         normalized_order = "asc" if order.lower() == "asc" else "desc"
         matches = db.get_person_timeline(
-            person_id, min_similarity=threshold, order=normalized_order
+            person_id, min_similarity=effective_threshold, order=normalized_order
         )
         return {
             "person": person,
-            "threshold": threshold,
+            "threshold": effective_threshold,
             "order": normalized_order,
             "matches": matches,
         }
 
-    async def _recompute_single_person(pid: int) -> None:
+    async def _recompute_single_person(
+        pid: int, min_similarity: float | None = None
+    ) -> None:
+        person_row = await asyncio.to_thread(db.get_person, pid)
+        if not person_row:
+            return
         emb_data = await asyncio.to_thread(db.get_person_embedding_data, pid)
         if not emb_data:
             return
         avatar_path, target_emb = emb_data
-        avatar_file = resolved_people_dir / f"{pid}.jpg"
-        src_avatar = Path(avatar_path) if avatar_path else avatar_file
-        if src_avatar.exists():
-            try:
-                pil_img = await asyncio.to_thread(load_pil_image, src_avatar)
-                # Pad tight 320x320 face avatars so SCRFD has enough context around the face
-                padded = ImageOps.expand(
-                    pil_img,
-                    border=max(pil_img.size) // 2,
-                    fill=(128, 128, 128),
-                )
-                bgr = await asyncio.to_thread(pil_to_bgr, padded)
-                detected = await asyncio.to_thread(face_engine.extract_faces, bgr)
-                if detected:
-                    target_emb = detected[0].embedding
-                    await asyncio.to_thread(db.update_person_embedding, pid, target_emb)
-            except Exception:
-                pass
+        effective_thresh = (
+            float(min_similarity)
+            if min_similarity is not None
+            else float(person_row.get("default_threshold", 0.55))
+        )
+
+        # Only re-extract from single avatar when there is <= 1 reference photo
+        if int(person_row.get("reference_count") or 0) <= 1:
+            avatar_file = resolved_people_dir / f"{pid}.jpg"
+            src_avatar = Path(avatar_path) if avatar_path else avatar_file
+            if src_avatar.exists():
+                try:
+                    pil_img = await asyncio.to_thread(load_pil_image, src_avatar)
+                    # Pad tight 320x320 face avatars so SCRFD has enough context around the face
+                    padded = ImageOps.expand(
+                        pil_img,
+                        border=max(pil_img.size) // 2,
+                        fill=(128, 128, 128),
+                    )
+                    bgr = await asyncio.to_thread(pil_to_bgr, padded)
+                    detected = await asyncio.to_thread(face_engine.extract_faces, bgr)
+                    if detected:
+                        target_emb = detected[0].embedding
+                        await asyncio.to_thread(db.update_person_embedding, pid, target_emb)
+                except Exception:
+                    pass
 
         await asyncio.to_thread(db.clear_person_matches, pid)
         records, matrix = await asyncio.to_thread(db.load_all_face_records)
         if records:
             sims = face_engine.cosine_similarities(target_emb, matrix)
-            min_sim = float(settings.precompute_min_threshold)
             match_rows = [
                 (pid, rec["photo_id"], rec["face_id"], float(sim), rec["bbox"])
                 for rec, sim in zip(records, sims.tolist())
-                if sim >= min_sim
+                if sim >= effective_thresh
             ]
             if match_rows:
                 await asyncio.to_thread(db.upsert_person_matches, match_rows)
@@ -616,31 +676,100 @@ def create_app(
     @app.post("/api/people/{person_id}/recompute")
     async def recompute_person_matches(
         person_id: int,
-        threshold: float = settings.default_threshold,
+        threshold: float | None = None,
         order: str = "desc",
     ) -> dict:
-        existing = await asyncio.to_thread(db.get_person, person_id, threshold)
+        existing = await asyncio.to_thread(db.get_person, person_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Person not found.")
+
+        effective_threshold = (
+            max(0.20, min(0.80, float(threshold)))
+            if threshold is not None
+            else float(existing.get("default_threshold", 0.55))
+        )
+        if threshold is not None:
+            await asyncio.to_thread(
+                db.update_person, person_id, default_threshold=effective_threshold
+            )
 
         member_ids = await asyncio.to_thread(db.get_group_member_ids, person_id)
         if member_ids:
             for mid in member_ids:
-                await _recompute_single_person(mid)
+                await _recompute_single_person(mid, effective_threshold)
         else:
-            await _recompute_single_person(person_id)
+            await _recompute_single_person(person_id, effective_threshold)
 
         normalized_order = "asc" if order.lower() == "asc" else "desc"
-        person = await asyncio.to_thread(db.get_person, person_id, threshold)
+        person = await asyncio.to_thread(db.get_person, person_id, effective_threshold)
         matches = await asyncio.to_thread(
-            db.get_person_timeline, person_id, threshold, normalized_order
+            db.get_person_timeline, person_id, effective_threshold, normalized_order
         )
         return {
             "person": person,
-            "threshold": threshold,
+            "threshold": effective_threshold,
             "order": normalized_order,
             "matches": matches,
         }
+
+    @app.post("/api/people/{person_id}/references")
+    async def add_person_reference(
+        person_id: int,
+        file: UploadFile = File(...),
+        face_index: int = Form(0),
+    ) -> dict:
+        existing = await asyncio.to_thread(db.get_person, person_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        if existing.get("member_ids"):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot add reference photos directly to a group.",
+            )
+
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty image upload.")
+
+        try:
+            pil_img = await asyncio.to_thread(load_pil_image, raw)
+            bgr = await asyncio.to_thread(pil_to_bgr, pil_img)
+            raw_faces = await asyncio.to_thread(face_engine.extract_faces, bgr)
+            ref_faces = _filter_reference_faces(raw_faces)
+        except Exception as exc:
+            detail_msg = str(exc) or type(exc).__name__
+            raise HTTPException(
+                status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}"
+            ) from exc
+
+        if not ref_faces:
+            raise HTTPException(status_code=400, detail="No face detected in the image.")
+
+        idx = max(0, min(face_index, len(ref_faces) - 1))
+        target_face = ref_faces[idx]
+
+        added = await asyncio.to_thread(
+            db.add_person_reference, person_id, target_face.embedding, None
+        )
+        if not added:
+            raise HTTPException(status_code=404, detail="Person not found.")
+        mean_vec, _ref_count = added
+
+        effective_threshold = float(existing.get("default_threshold", 0.55))
+        await asyncio.to_thread(db.clear_person_matches, person_id)
+        records, matrix = await asyncio.to_thread(db.load_all_face_records)
+        if records:
+            sims = face_engine.cosine_similarities(mean_vec, matrix)
+            match_rows = [
+                (person_id, rec["photo_id"], rec["face_id"], float(sim), rec["bbox"])
+                for rec, sim in zip(records, sims.tolist())
+                if sim >= effective_threshold
+            ]
+            if match_rows:
+                await asyncio.to_thread(db.upsert_person_matches, match_rows)
+
+        updated = await asyncio.to_thread(db.get_person, person_id, effective_threshold)
+        return updated or existing
 
     @app.patch("/api/people/{person_id}")
     def update_person(person_id: int, req: PersonUpdateRequest) -> dict:
@@ -649,10 +778,13 @@ def create_app(
             clean_name = req.name.strip()
             if not clean_name:
                 raise HTTPException(status_code=400, detail="Person name cannot be empty.")
-        if clean_name is None and req.is_pinned is None:
+        if clean_name is None and req.is_pinned is None and req.default_threshold is None:
             raise HTTPException(status_code=400, detail="No fields provided to update.")
         updated = db.update_person(
-            person_id, name=clean_name, is_pinned=req.is_pinned
+            person_id,
+            name=clean_name,
+            is_pinned=req.is_pinned,
+            default_threshold=req.default_threshold,
         )
         if not updated:
             raise HTTPException(status_code=404, detail="Person not found.")

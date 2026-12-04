@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     det_size: tuple[int, int] = (1600, 1600)
     det_thresh: float = 0.35
     tiled_detection: bool = True
-    default_threshold: float = 0.40
+    default_threshold: float = 0.55
     precompute_min_threshold: float = 0.25
     thumbnail_max_size: int = 480
     sync_concurrency: int = 5
@@ -41,6 +41,7 @@ class Settings(BaseSettings):
         ".webp",
         ".heic",
         ".heif",
+        ".dng",
     )
 
     @property

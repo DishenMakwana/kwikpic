@@ -177,8 +177,8 @@ export default function PeoplePage(): JSX.Element {
           )}
 
           {loading ? (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {Array.from({ length: 6 }).map((_, idx) => (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {Array.from({ length: 5 }).map((_, idx) => (
                 <div
                   key={idx}
                   className="aspect-square animate-pulse rounded-xl bg-zinc-900/90"
@@ -205,7 +205,7 @@ export default function PeoplePage(): JSX.Element {
               </Link>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
               {people.map((person, index) => {
                 const isEditing = editingId === person.id;
                 const isBusy = busyId === person.id;

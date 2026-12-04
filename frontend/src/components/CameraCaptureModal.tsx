@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Camera, FlipHorizontal2, Loader2, RefreshCw, X } from "lucide-react";
 import type { CameraCaptureModalProps } from "@/types/components";
@@ -19,6 +20,11 @@ export function CameraCaptureModal({
   const [isStarting, setIsStarting] = useState(false);
   const [isReady, setIsReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -170,7 +176,11 @@ export function CameraCaptureModal({
     );
   }
 
-  return (
+  if (!mounted) {
+    return <></>;
+  }
+
+  return createPortal(
     <AnimatePresence>
       {open && (
         <motion.div
@@ -186,7 +196,7 @@ export function CameraCaptureModal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            className="relative w-full max-w-lg overflow-hidden rounded-3xl border border-white/[0.1] bg-[#141416] p-5 shadow-2xl"
+            className="relative max-h-[calc(100vh-2rem)] w-full max-w-lg overflow-y-auto rounded-3xl border border-white/[0.1] bg-[#141416] p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-4 flex items-center justify-between">
@@ -306,6 +316,7 @@ export function CameraCaptureModal({
           </motion.div>
         </motion.div>
       )}
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.body
   );
 }
