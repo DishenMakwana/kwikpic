@@ -381,11 +381,13 @@ export async function fetchAllPhotos({
   offset = 0,
   order = "desc",
   folderId = null,
+  favoritesOnly = false,
 }: {
   limit?: number;
   offset?: number;
   order?: "asc" | "desc";
   folderId?: number | null;
+  favoritesOnly?: boolean;
 } = {}): Promise<AllPhotosResponse> {
   const params = new URLSearchParams({
     limit: String(limit),
@@ -395,12 +397,83 @@ export async function fetchAllPhotos({
   if (folderId !== null) {
     params.set("folder_id", String(folderId));
   }
+  if (favoritesOnly) {
+    params.set("favorites_only", "true");
+  }
   const res = await fetch(`/api/photos?${params.toString()}`, {
     cache: "no-store",
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to load synced photos");
+  }
+  return res.json();
+}
+
+export async function togglePhotoFavorite(
+  photoId: number,
+  isFavorite: boolean
+): Promise<{ photo_id: number; is_favorite: boolean }> {
+  const res = await fetch(`/api/photos/${photoId}/favorite`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ is_favorite: isFavorite }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to update favorite");
+  }
+  return res.json();
+}
+
+export async function bulkSetFavorite(
+  photoIds: number[],
+  isFavorite: boolean
+): Promise<{ updated: number; is_favorite: boolean }> {
+  const res = await fetch("/api/photos/favorite", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ photo_ids: photoIds, is_favorite: isFavorite }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to update favorites");
+  }
+  return res.json();
+}
+
+export async function downloadPhotosZip(photoIds: number[]): Promise<void> {
+  const res = await fetch("/api/photos/download-zip", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ photo_ids: photoIds }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to create ZIP archive");
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "kwikpic-photos.zip";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function bulkDeletePhotos(
+  photoIds: number[]
+): Promise<{ deleted_ids: number[]; deleted_count: number }> {
+  const res = await fetch("/api/photos/bulk-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ photo_ids: photoIds }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to delete photos");
   }
   return res.json();
 }

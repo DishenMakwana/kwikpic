@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
+import io
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -49,6 +51,19 @@ class PersonUpdateRequest(BaseModel):
 class PersonGroupCreateRequest(BaseModel):
     name: str
     member_ids: list[int]
+
+
+class PhotoFavoriteRequest(BaseModel):
+    is_favorite: bool
+
+
+class BulkPhotoFavoriteRequest(BaseModel):
+    photo_ids: list[int]
+    is_favorite: bool
+
+
+class BulkPhotoIdsRequest(BaseModel):
+    photo_ids: list[int]
 
 
 def create_app(
@@ -424,13 +439,101 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         order: Literal["asc", "desc"] = Query(default="desc"),
         folder_id: int | None = Query(default=None),
+        favorites_only: bool = Query(default=False),
     ) -> dict:
         return db.list_photos(
             limit=limit,
             offset=offset,
             order=order,
             folder_id=folder_id,
+            favorites_only=favorites_only,
         )
+
+    @app.patch("/api/photos/{photo_id}/favorite")
+    def set_photo_favorite(photo_id: int, req: PhotoFavoriteRequest) -> dict:
+        updated = db.set_photo_favorite(photo_id, req.is_favorite)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Photo not found.")
+        return updated
+
+    @app.post("/api/photos/favorite")
+    def bulk_set_photo_favorite(req: BulkPhotoFavoriteRequest) -> dict:
+        ids = list(dict.fromkeys(int(pid) for pid in req.photo_ids))
+        if not ids:
+            raise HTTPException(status_code=400, detail="No photo IDs provided.")
+        updated_count = db.set_photos_favorite(ids, req.is_favorite)
+        return {"updated": updated_count, "is_favorite": req.is_favorite}
+
+    @app.post("/api/photos/download-zip")
+    async def download_photos_zip(
+        req: BulkPhotoIdsRequest, background_tasks: BackgroundTasks
+    ) -> FileResponse:
+        import os
+        import tempfile
+
+        ids = list(dict.fromkeys(int(pid) for pid in req.photo_ids))
+        if not ids:
+            raise HTTPException(status_code=400, detail="No photo IDs provided.")
+        photos = await asyncio.to_thread(db.get_photos_by_ids, ids)
+        if not photos:
+            raise HTTPException(status_code=404, detail="No matching photos found.")
+
+        def _build_zip_file() -> str:
+            fd, tmp_zip = tempfile.mkstemp(prefix="kwikpic-", suffix=".zip")
+            os.close(fd)
+            used_names: dict[str, int] = {}
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+                for p in photos:
+                    src = Path(p["path"])
+                    if not src.exists() or not src.is_file():
+                        continue
+                    arc_name = str(p["filename"] or src.name)
+                    if arc_name in used_names:
+                        used_names[arc_name] += 1
+                        stem = Path(arc_name).stem
+                        suffix = Path(arc_name).suffix
+                        arc_name = f"{stem}_{used_names[arc_name]}{suffix}"
+                    else:
+                        used_names[arc_name] = 1
+                    zf.write(src, arcname=arc_name)
+            return tmp_zip
+
+        tmp_zip_path = await asyncio.to_thread(_build_zip_file)
+        background_tasks.add_task(lambda path: Path(path).unlink(missing_ok=True), tmp_zip_path)
+        return FileResponse(
+            tmp_zip_path,
+            media_type="application/zip",
+            filename="kwikpic-photos.zip",
+        )
+
+    @app.post("/api/photos/bulk-delete")
+    async def bulk_delete_photos(req: BulkPhotoIdsRequest) -> dict:
+        ids = list(dict.fromkeys(int(pid) for pid in req.photo_ids))
+        if not ids:
+            raise HTTPException(status_code=400, detail="No photo IDs provided.")
+        photos = await asyncio.to_thread(db.get_photos_by_ids, ids)
+        if not photos:
+            raise HTTPException(status_code=404, detail="No matching photos found.")
+
+        def _unlink_files() -> None:
+            for p in photos:
+                pid = int(p["id"])
+                src = Path(p["path"])
+                try:
+                    src.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                thumb = resolved_thumb_dir / f"{pid}.jpg"
+                try:
+                    thumb.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        await asyncio.to_thread(_unlink_files)
+        deleted_ids = await asyncio.to_thread(
+            db.delete_photos_by_ids, [int(p["id"]) for p in photos]
+        )
+        return {"deleted_ids": deleted_ids, "deleted_count": len(deleted_ids)}
 
     @app.get("/api/thumbnails/{photo_id}")
     def get_thumbnail(photo_id: int):

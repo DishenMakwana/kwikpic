@@ -72,6 +72,12 @@ export interface PhotoTimelineViewProps {
   showBoxes?: boolean;
   isMultiFace?: boolean;
   showSimilarity?: boolean;
+  showFavoriteToggle?: boolean;
+  onToggleFavorite?: (photoId: number, nextFavorite: boolean) => void;
+  selectable?: boolean;
+  selectedIds?: Set<number>;
+  onToggleSelect?: (photoId: number) => void;
+  onToggleSelectGroup?: (photoIds: number[]) => void;
   onSelectMatch: (match: SearchMatch, globalIndex: number) => void;
 }
 

@@ -8,7 +8,7 @@ import {
   useState,
   type JSX,
 } from "react";
-import { Download, FolderOpen } from "lucide-react";
+import { Check, Download, FolderOpen, Star } from "lucide-react";
 import { fullImageUrl, revealInFinder, thumbnailUrl } from "@/lib/api";
 import { getFaceColor } from "@/lib/face-colors";
 import type {
@@ -113,6 +113,12 @@ export function PhotoTimelineView({
   showBoxes = false,
   isMultiFace = false,
   showSimilarity = true,
+  showFavoriteToggle = false,
+  onToggleFavorite,
+  selectable = false,
+  selectedIds,
+  onToggleSelect,
+  onToggleSelectGroup,
   onSelectMatch,
 }: PhotoTimelineViewProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -172,6 +178,8 @@ export function PhotoTimelineView({
     return result;
   }, [matches, groupByDate]);
 
+  const selectionActive = Boolean(selectable && selectedIds && selectedIds.size > 0);
+
   return (
     <div ref={containerRef} className="space-y-7">
       {groups.map((group) => {
@@ -180,13 +188,47 @@ export function PhotoTimelineView({
           containerWidth,
           targetHeight
         );
+        const groupPhotoIds = group.items.map((item) => item.match.photo_id);
+        const allGroupSelected =
+          selectable &&
+          selectedIds &&
+          groupPhotoIds.length > 0 &&
+          groupPhotoIds.every((id) => selectedIds.has(id));
+
         return (
-          <section key={group.key} className="space-y-2.5">
+          <section key={group.key} className="group/date space-y-2.5">
             {groupByDate && (
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-medium text-zinc-200">
-                  {group.label}
-                </h3>
+                <div className="flex items-center gap-2">
+                  {selectable && onToggleSelectGroup && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleSelectGroup(groupPhotoIds)}
+                      aria-label={
+                        allGroupSelected
+                          ? `Deselect all photos from ${group.label}`
+                          : `Select all photos from ${group.label}`
+                      }
+                      title={
+                        allGroupSelected
+                          ? "Deselect date group"
+                          : "Select all in date group"
+                      }
+                      className={`flex h-5 w-5 items-center justify-center rounded-full transition ${
+                        allGroupSelected
+                          ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-sm"
+                          : selectionActive
+                            ? "bg-zinc-700/80 text-zinc-300 opacity-100 hover:bg-zinc-600"
+                            : "bg-zinc-800 text-zinc-400 opacity-0 hover:bg-zinc-700 hover:text-zinc-100 group-hover/date:opacity-100"
+                      }`}
+                    >
+                      <Check className="h-3 w-3 stroke-[3]" />
+                    </button>
+                  )}
+                  <h3 className="text-sm font-medium text-zinc-200">
+                    {group.label}
+                  </h3>
+                </div>
                 <span className="text-[11px] text-zinc-500">
                   {group.items.length}{" "}
                   {group.items.length === 1 ? "photo" : "photos"}
@@ -198,6 +240,10 @@ export function PhotoTimelineView({
               {rows.map((row, rIdx) => (
                 <div key={rIdx} className="flex items-stretch gap-1">
                   {row.items.map(({ match, globalIndex, width }) => {
+                    const isSelected = Boolean(
+                      selectable && selectedIds?.has(match.photo_id)
+                    );
+                    const isFav = Boolean(match.is_favorite);
                     const faceBoxes =
                       match.matched_faces && match.matched_faces.length > 0
                         ? match.matched_faces
@@ -212,28 +258,68 @@ export function PhotoTimelineView({
                     return (
                       <div
                         key={match.photo_id}
-                        onClick={() => onSelectMatch(match, globalIndex)}
+                        onClick={() => {
+                          if (selectionActive && onToggleSelect) {
+                            onToggleSelect(match.photo_id);
+                          } else {
+                            onSelectMatch(match, globalIndex);
+                          }
+                        }}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
-                            onSelectMatch(match, globalIndex);
+                            if (selectionActive && onToggleSelect) {
+                              onToggleSelect(match.photo_id);
+                            } else {
+                              onSelectMatch(match, globalIndex);
+                            }
                           }
                         }}
                         style={{
                           width: `${width}px`,
                           height: `${row.height}px`,
                         }}
-                        className="group relative shrink-0 cursor-pointer overflow-hidden bg-zinc-900 text-left transition-[width,height] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] animate-[photoTileIn_260ms_cubic-bezier(0.22,1,0.36,1)] focus:outline-none"
+                        className={`group relative shrink-0 cursor-pointer overflow-hidden text-left transition-[width,height,padding,background-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] animate-[photoTileIn_260ms_cubic-bezier(0.22,1,0.36,1)] focus:outline-none ${
+                          isSelected
+                            ? "bg-zinc-900 p-1.5 ring-1 ring-inset ring-[#A8C7FA]/80"
+                            : "bg-zinc-900"
+                        }`}
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
                           src={thumbnailUrl(match.photo_id)}
                           alt={match.filename}
                           loading="lazy"
-                          className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                          className={`h-full w-full object-cover transition duration-300 ${
+                            isSelected
+                              ? "rounded-sm"
+                              : "group-hover:scale-[1.03]"
+                          }`}
                         />
+
+                        {selectable && onToggleSelect && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleSelect(match.photo_id);
+                            }}
+                            aria-label={
+                              isSelected ? "Deselect photo" : "Select photo"
+                            }
+                            className={`absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
+                              isSelected
+                                ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
+                                : selectionActive
+                                  ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
+                                  : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
+                            }`}
+                          >
+                            <Check className="h-3.5 w-3.5 stroke-[3]" />
+                          </button>
+                        )}
 
                         {showBoxes &&
                           match.width > 0 &&
@@ -267,6 +353,39 @@ export function PhotoTimelineView({
                           <span className="pointer-events-none absolute right-2.5 top-2 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 opacity-0 transition group-hover:opacity-100">
                             {Math.round(match.similarity * 100)}%
                           </span>
+                        )}
+
+                        {showFavoriteToggle && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleFavorite?.(match.photo_id, !isFav);
+                            }}
+                            title={
+                              isFav
+                                ? "Remove from Favorites"
+                                : "Mark as Favorite"
+                            }
+                            aria-label={
+                              isFav
+                                ? "Remove from Favorites"
+                                : "Mark as Favorite"
+                            }
+                            className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
+                              isFav
+                                ? "opacity-100 hover:scale-110"
+                                : "opacity-0 hover:scale-110 group-hover:opacity-100"
+                            }`}
+                          >
+                            <Star
+                              className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
+                                isFav
+                                  ? "fill-white text-white"
+                                  : "text-white/90"
+                              }`}
+                            />
+                          </button>
                         )}
 
                         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 py-2 opacity-0 transition group-hover:opacity-100">

@@ -10,6 +10,7 @@ import {
   LayoutGrid,
   ShieldCheck,
   Sparkles,
+  Star,
   Users,
 } from "lucide-react";
 import type { SidebarProps } from "@/types/components";
@@ -24,6 +25,7 @@ export function Sidebar({
   const navItems = [
     { href: "/", label: "Face Search", icon: LayoutGrid },
     { href: "/photos", label: "Gallery", icon: Images },
+    { href: "/favorites", label: "Favorites", icon: Star },
     { href: "/people", label: "People", icon: Users },
     { href: "/library", label: "Photo Library", icon: FolderSync },
   ];

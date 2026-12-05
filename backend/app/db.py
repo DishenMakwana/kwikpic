@@ -203,6 +203,7 @@ class Database:
                     ADD COLUMN IF NOT EXISTS dpi_x DOUBLE PRECISION,
                     ADD COLUMN IF NOT EXISTS dpi_y DOUBLE PRECISION,
                     ADD COLUMN IF NOT EXISTS orientation INTEGER,
+                    ADD COLUMN IF NOT EXISTS is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
                     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     """
@@ -226,6 +227,9 @@ class Database:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_photos_folder_id ON photos(folder_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_photos_is_favorite ON photos(is_favorite) WHERE is_favorite = TRUE"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_photos_taken_at ON photos(taken_at DESC)"
@@ -635,12 +639,73 @@ class Database:
         self.invalidate_face_cache()
         return photo_ids
 
-    def delete_photos_by_ids(self, photo_ids: list[int]) -> None:
+    def delete_photos_by_ids(self, photo_ids: list[int]) -> list[int]:
         if not photo_ids:
-            return
+            return []
         with self._connect() as conn:
-            conn.execute("DELETE FROM photos WHERE id = ANY(%s)", (photo_ids,))
+            folder_rows = conn.execute(
+                "SELECT DISTINCT folder_id FROM photos WHERE id = ANY(%s) AND folder_id IS NOT NULL",
+                (photo_ids,),
+            ).fetchall()
+            deleted_rows = conn.execute(
+                "DELETE FROM photos WHERE id = ANY(%s) RETURNING id",
+                (photo_ids,),
+            ).fetchall()
+            for fr in folder_rows:
+                fid = int(fr["folder_id"])
+                counts = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*)::INTEGER AS photo_count,
+                        COALESCE(SUM(face_count), 0)::INTEGER AS face_count
+                    FROM photos
+                    WHERE folder_id = %s
+                    """,
+                    (fid,),
+                ).fetchone()
+                conn.execute(
+                    """
+                    UPDATE synced_folders
+                    SET photo_count = %s, face_count = %s, updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (int(counts["photo_count"]), int(counts["face_count"]), fid),
+                )
         self.invalidate_face_cache()
+        return [int(r["id"]) for r in deleted_rows]
+
+    def get_photos_by_ids(self, photo_ids: list[int]) -> list[dict]:
+        if not photo_ids:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, path, filename, folder_id FROM photos WHERE id = ANY(%s)",
+                (photo_ids,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_photo_favorite(self, photo_id: int, is_favorite: bool) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE photos
+                SET is_favorite = %s, updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, is_favorite
+                """,
+                (bool(is_favorite), photo_id),
+            ).fetchone()
+            return {"photo_id": int(row["id"]), "is_favorite": bool(row["is_favorite"])} if row else None
+
+    def set_photos_favorite(self, photo_ids: list[int], is_favorite: bool) -> int:
+        if not photo_ids:
+            return 0
+        with self._connect() as conn:
+            res = conn.execute(
+                "UPDATE photos SET is_favorite = %s, updated_at = NOW() WHERE id = ANY(%s)",
+                (bool(is_favorite), photo_ids),
+            )
+            return int(res.rowcount or 0)
 
     def get_photo(self, photo_id: int) -> dict | None:
         with self._connect() as conn:
@@ -1535,14 +1600,21 @@ class Database:
         offset: int = 0,
         order: str = "desc",
         folder_id: int | None = None,
+        favorites_only: bool = False,
     ) -> dict:
         """Return paginated synced photos sorted by taken_at (default DESC)."""
         order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
-        where_clause = "WHERE folder_id = %s" if folder_id is not None else ""
-        count_params: tuple = (folder_id,) if folder_id is not None else ()
-        query_params: tuple = (
-            (folder_id, limit, offset) if folder_id is not None else (limit, offset)
-        )
+        conditions: list[str] = []
+        filter_params: list = []
+        if folder_id is not None:
+            conditions.append("folder_id = %s")
+            filter_params.append(folder_id)
+        if favorites_only:
+            conditions.append("is_favorite = TRUE")
+
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        count_params = tuple(filter_params)
+        query_params = tuple([*filter_params, limit, offset])
 
         with self._connect() as conn:
             total_row = conn.execute(
@@ -1584,7 +1656,8 @@ class Database:
                     color_space,
                     dpi_x,
                     dpi_y,
-                    orientation
+                    orientation,
+                    is_favorite
                 FROM photos
                 {where_clause}
                 ORDER BY taken_at {order_dir} NULLS LAST, id {order_dir}
@@ -1626,6 +1699,7 @@ class Database:
                 "dpi_x": r["dpi_x"],
                 "dpi_y": r["dpi_y"],
                 "orientation": r["orientation"],
+                "is_favorite": bool(r["is_favorite"]),
                 "bbox": [0, 0, 0, 0],
                 "similarity": 0.0,
             }

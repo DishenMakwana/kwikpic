@@ -860,3 +860,66 @@ def test_person_saved_threshold_and_multi_reference(
         assert ref2.status_code == 200
         assert ref2.json()["reference_count"] == 2
         assert ref2.json()["default_threshold"] == 0.55
+
+
+def test_favorites_zip_download_and_bulk_delete(
+    tmp_path: Path, test_schema: str
+) -> None:
+    import zipfile
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p1 = photos_dir / "one.png"
+    p2 = photos_dir / "two.png"
+    _make_png(p1, (230, 20, 20))
+    _make_png(p2, (20, 230, 20))
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        all_photos = client.get("/api/photos").json()["photos"]
+        assert len(all_photos) == 2
+        id_one = next(p["photo_id"] for p in all_photos if p["filename"] == "one.png")
+        id_two = next(p["photo_id"] for p in all_photos if p["filename"] == "two.png")
+
+        # Mark one.png as favorite
+        fav_res = client.patch(
+            f"/api/photos/{id_one}/favorite", json={"is_favorite": True}
+        )
+        assert fav_res.status_code == 200
+        assert fav_res.json()["is_favorite"] is True
+
+        favs = client.get("/api/photos?favorites_only=true").json()
+        assert favs["total"] == 1
+        assert favs["photos"][0]["filename"] == "one.png"
+
+        # Download ZIP of both photos
+        zip_res = client.post(
+            "/api/photos/download-zip", json={"photo_ids": [id_one, id_two]}
+        )
+        assert zip_res.status_code == 200
+        assert zip_res.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(zip_res.content), "r") as zf:
+            assert sorted(zf.namelist()) == ["one.png", "two.png"]
+
+        # Bulk delete one.png (should remove from disk and DB)
+        del_res = client.post(
+            "/api/photos/bulk-delete", json={"photo_ids": [id_one]}
+        )
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted_count"] == 1
+        assert not p1.exists()
+        assert p2.exists()
+
+        remaining = client.get("/api/photos").json()
+        assert remaining["total"] == 1
+        assert remaining["photos"][0]["filename"] == "two.png"

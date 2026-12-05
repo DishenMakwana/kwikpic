@@ -73,6 +73,7 @@ export interface SearchMatch {
   dpi_x?: number | null;
   dpi_y?: number | null;
   orientation?: number | null;
+  is_favorite?: boolean;
   bbox: [number, number, number, number];
   bboxes?: [number, number, number, number][];
   matched_faces?: MatchedFaceBox[];
