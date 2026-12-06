@@ -5,7 +5,7 @@ import { Cpu, FolderCheck, Image as ImageIcon, Users } from "lucide-react";
 import { FolderScanner } from "@/components/FolderScanner";
 import { PageTransition } from "@/components/PageTransition";
 import { Sidebar } from "@/components/Sidebar";
-import { fetchStats } from "@/lib/api";
+import { fetchStats, getCachedStats } from "@/lib/api";
 import type { LibraryStats } from "@/types/face-search";
 
 export default function LibraryPage(): JSX.Element {
@@ -13,11 +13,12 @@ export default function LibraryPage(): JSX.Element {
   const [stats, setStats] = useState<LibraryStats | null>(null);
 
   const refreshStats = useCallback(async () => {
+    const cached = getCachedStats();
+    if (cached) {
+      setStats(cached);
+    }
     try {
-      const [data] = await Promise.all([
-        fetchStats(),
-        new Promise((resolve) => setTimeout(resolve, 350)),
-      ]);
+      const data = await fetchStats();
       setStats(data);
     } catch {
       // Backend might still be booting

@@ -14,31 +14,55 @@ import { getFaceColor } from "@/lib/face-colors";
 import type {
   DateGroup,
   JustifiedRow,
+  MonthGroup,
   PhotoTimelineViewProps,
 } from "@/types/components";
 import type { SearchMatch } from "@/types/face-search";
 
 const GAP_PX = 4;
 
-function formatDateHeading(iso: string | null): { key: string; label: string } {
+function formatMonthAndDateHeading(iso: string | null): {
+  monthKey: string;
+  monthLabel: string;
+  dateKey: string;
+  dateLabel: string;
+} {
   if (!iso) {
-    return { key: "unknown", label: "Unknown Date" };
+    return {
+      monthKey: "unknown",
+      monthLabel: "Unknown Date",
+      dateKey: "unknown",
+      dateLabel: "Unknown Date",
+    };
   }
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
-    return { key: "unknown", label: "Unknown Date" };
+    return {
+      monthKey: "unknown",
+      monthLabel: "Unknown Date",
+      dateKey: "unknown",
+      dateLabel: "Unknown Date",
+    };
   }
+  const nowYear = new Date().getFullYear();
   const year = date.getFullYear();
-  const key = `${year}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(
-    date.getDate()
-  ).padStart(2, "0")}`;
-  const label = date.toLocaleDateString("en-US", {
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const isCurrentYear = year === nowYear;
+
+  const monthKey = `${year}-${String(month).padStart(2, "0")}`;
+  const monthName = date.toLocaleDateString("en-US", { month: "long" });
+  const monthLabel = isCurrentYear ? monthName : `${monthName} ${year}`;
+
+  const dateKey = `${monthKey}-${String(day).padStart(2, "0")}`;
+  const dateLabel = date.toLocaleDateString("en-US", {
     weekday: "short",
     month: "short",
     day: "numeric",
-    year: "numeric",
+    ...(isCurrentYear ? {} : { year: "numeric" }),
   });
-  return { key, label };
+
+  return { monthKey, monthLabel, dateKey, dateLabel };
 }
 
 function getDownloadFilename(filename: string): string {
@@ -152,91 +176,152 @@ export function PhotoTimelineView({
 
   const targetHeight = containerWidth < 640 ? 170 : 205;
 
-  const groups = useMemo<DateGroup[]>(() => {
+  const monthGroups = useMemo<MonthGroup[]>(() => {
     if (!groupByDate) {
       return [
         {
           key: "all",
           label: "",
-          items: matches.map((match, globalIndex) => ({ match, globalIndex })),
+          dates: [
+            {
+              key: "all",
+              label: "",
+              items: matches.map((match, globalIndex) => ({
+                match,
+                globalIndex,
+              })),
+            },
+          ],
         },
       ];
     }
 
-    const result: DateGroup[] = [];
-    const byKey = new Map<string, DateGroup>();
+    const months: MonthGroup[] = [];
+    const monthByKey = new Map<string, MonthGroup>();
+    const dateByKey = new Map<string, DateGroup>();
+
     matches.forEach((match, idx) => {
-      const { key, label } = formatDateHeading(match.taken_at);
-      let group = byKey.get(key);
-      if (!group) {
-        group = { key, label, items: [] };
-        byKey.set(key, group);
-        result.push(group);
+      const { monthKey, monthLabel, dateKey, dateLabel } =
+        formatMonthAndDateHeading(match.taken_at);
+      let monthGroup = monthByKey.get(monthKey);
+      if (!monthGroup) {
+        monthGroup = { key: monthKey, label: monthLabel, dates: [] };
+        monthByKey.set(monthKey, monthGroup);
+        months.push(monthGroup);
       }
-      group.items.push({ match, globalIndex: idx });
+
+      let dateGroup = dateByKey.get(dateKey);
+      if (!dateGroup) {
+        dateGroup = { key: dateKey, label: dateLabel, items: [] };
+        dateByKey.set(dateKey, dateGroup);
+        monthGroup.dates.push(dateGroup);
+      }
+      dateGroup.items.push({ match, globalIndex: idx });
     });
-    return result;
+
+    return months;
   }, [matches, groupByDate]);
 
   const selectionActive = Boolean(selectable && selectedIds && selectedIds.size > 0);
 
   return (
-    <div ref={containerRef} className="space-y-7">
-      {groups.map((group) => {
-        const rows = buildJustifiedRows(
-          group.items,
-          containerWidth,
-          targetHeight
-        );
-        const groupPhotoIds = group.items.map((item) => item.match.photo_id);
-        const allGroupSelected =
-          selectable &&
-          selectedIds &&
-          groupPhotoIds.length > 0 &&
-          groupPhotoIds.every((id) => selectedIds.has(id));
+    <div ref={containerRef} className="space-y-9">
+      {monthGroups.map((month) => (
+        <section key={month.key} className="space-y-4">
+          {groupByDate && month.label && (
+            <h2 className="text-[24px] font-normal tracking-tight text-zinc-100">
+              {month.label}
+            </h2>
+          )}
 
-        return (
-          <section key={group.key} className="group/date space-y-2.5">
-            {groupByDate && (
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  {selectable && onToggleSelectGroup && (
-                    <button
-                      type="button"
-                      onClick={() => onToggleSelectGroup(groupPhotoIds)}
-                      aria-label={
-                        allGroupSelected
-                          ? `Deselect all photos from ${group.label}`
-                          : `Select all photos from ${group.label}`
-                      }
-                      title={
-                        allGroupSelected
-                          ? "Deselect date group"
-                          : "Select all in date group"
-                      }
-                      className={`flex h-5 w-5 items-center justify-center rounded-full transition ${
-                        allGroupSelected
-                          ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-sm"
-                          : selectionActive
-                            ? "bg-zinc-700/80 text-zinc-300 opacity-100 hover:bg-zinc-600"
-                            : "bg-zinc-800 text-zinc-400 opacity-0 hover:bg-zinc-700 hover:text-zinc-100 group-hover/date:opacity-100"
-                      }`}
-                    >
-                      <Check className="h-3 w-3 stroke-[3]" />
-                    </button>
+          <div className="flex flex-wrap items-start gap-x-5 gap-y-6">
+            {month.dates.map((group) => {
+              const totalNaturalWidth =
+                group.items.reduce((sum, item) => {
+                  const rawRatio =
+                    item.match.width > 0 && item.match.height > 0
+                      ? item.match.width / item.match.height
+                      : 1;
+                  const ratio = Math.max(0.5, Math.min(rawRatio, 2.2));
+                  return sum + ratio * targetHeight;
+                }, 0) +
+                Math.max(0, group.items.length - 1) * GAP_PX;
+
+              const isCompactCluster =
+                groupByDate && totalNaturalWidth < containerWidth * 0.72;
+              const rows = isCompactCluster
+                ? [
+                    {
+                      height: targetHeight,
+                      items: group.items.map((item) => {
+                        const rawRatio =
+                          item.match.width > 0 && item.match.height > 0
+                            ? item.match.width / item.match.height
+                            : 1;
+                        const ratio = Math.max(0.5, Math.min(rawRatio, 2.2));
+                        return {
+                          match: item.match,
+                          globalIndex: item.globalIndex,
+                          width: targetHeight * ratio,
+                        };
+                      }),
+                    },
+                  ]
+                : buildJustifiedRows(group.items, containerWidth, targetHeight);
+
+              const groupPhotoIds = group.items.map(
+                (item) => item.match.photo_id
+              );
+              const allGroupSelected =
+                selectable &&
+                selectedIds &&
+                groupPhotoIds.length > 0 &&
+                groupPhotoIds.every((id) => selectedIds.has(id));
+              const showGroupCheckbox = Boolean(
+                allGroupSelected || selectionActive
+              );
+
+              return (
+                <div
+                  key={group.key}
+                  className={`group/date space-y-2 ${
+                    isCompactCluster ? "max-w-full" : "w-full"
+                  }`}
+                >
+                  {groupByDate && (
+                    <div className="group/datehead flex items-center">
+                      {selectable && onToggleSelectGroup && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleSelectGroup(groupPhotoIds)}
+                          aria-label={
+                            allGroupSelected
+                              ? `Deselect all photos from ${group.label}`
+                              : `Select all photos from ${group.label}`
+                          }
+                          title={
+                            allGroupSelected
+                              ? "Deselect date group"
+                              : "Select all in date group"
+                          }
+                          className={`flex h-4 shrink-0 items-center justify-center rounded-full transition-all duration-150 ${
+                            allGroupSelected
+                              ? "mr-2 w-4 bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-sm"
+                              : showGroupCheckbox
+                                ? "mr-2 w-4 bg-zinc-700/80 text-zinc-200 opacity-100 hover:bg-zinc-300 hover:text-zinc-900"
+                                : "mr-0 w-0 overflow-hidden bg-zinc-300 text-zinc-900 opacity-0 group-hover/datehead:mr-2 group-hover/datehead:w-4 group-hover/datehead:opacity-100 group-hover/date:mr-2 group-hover/date:w-4 group-hover/date:opacity-100"
+                          }`}
+                        >
+                          <Check className="h-2.5 w-2.5 stroke-[3]" />
+                        </button>
+                      )}
+                      <h3 className="text-[13px] font-medium text-zinc-200">
+                        {group.label}
+                      </h3>
+                    </div>
                   )}
-                  <h3 className="text-sm font-medium text-zinc-200">
-                    {group.label}
-                  </h3>
-                </div>
-                <span className="text-[11px] text-zinc-500">
-                  {group.items.length}{" "}
-                  {group.items.length === 1 ? "photo" : "photos"}
-                </span>
-              </div>
-            )}
 
-            <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-1">
               {rows.map((row, rIdx) => (
                 <div key={rIdx} className="flex items-stretch gap-1">
                   {row.items.map(({ match, globalIndex, width }) => {
@@ -309,15 +394,19 @@ export function PhotoTimelineView({
                             aria-label={
                               isSelected ? "Deselect photo" : "Select photo"
                             }
-                            className={`absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
-                              isSelected
-                                ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
-                                : selectionActive
-                                  ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
-                                  : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
-                            }`}
+                            className="absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center"
                           >
-                            <Check className="h-3.5 w-3.5 stroke-[3]" />
+                            <span
+                              className={`flex h-4 w-4 items-center justify-center rounded-full transition ${
+                                isSelected
+                                  ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
+                                  : selectionActive
+                                    ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
+                                    : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
+                              }`}
+                            >
+                              <Check className="h-2.5 w-2.5 stroke-[3]" />
+                            </span>
                           </button>
                         )}
 
@@ -349,43 +438,47 @@ export function PhotoTimelineView({
                             );
                           })}
 
-                        {showSimilarity && (
-                          <span className="pointer-events-none absolute right-2.5 top-2 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 opacity-0 transition group-hover:opacity-100">
-                            {Math.round(match.similarity * 100)}%
-                          </span>
-                        )}
+                        {(showSimilarity || showFavoriteToggle) && (
+                          <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5">
+                            {showSimilarity && (
+                              <span className="rounded bg-black/65 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
+                                {Math.round(match.similarity * 100)}%
+                              </span>
+                            )}
 
-                        {showFavoriteToggle && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleFavorite?.(match.photo_id, !isFav);
-                            }}
-                            title={
-                              isFav
-                                ? "Remove from Favorites"
-                                : "Mark as Favorite"
-                            }
-                            aria-label={
-                              isFav
-                                ? "Remove from Favorites"
-                                : "Mark as Favorite"
-                            }
-                            className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
-                              isFav
-                                ? "opacity-100 hover:scale-110"
-                                : "opacity-0 hover:scale-110 group-hover:opacity-100"
-                            }`}
-                          >
-                            <Star
-                              className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
-                                isFav
-                                  ? "fill-white text-white"
-                                  : "text-white/90"
-                              }`}
-                            />
-                          </button>
+                            {showFavoriteToggle && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleFavorite?.(match.photo_id, !isFav);
+                                }}
+                                title={
+                                  isFav
+                                    ? "Remove from Favorites"
+                                    : "Mark as Favorite"
+                                }
+                                aria-label={
+                                  isFav
+                                    ? "Remove from Favorites"
+                                    : "Mark as Favorite"
+                                }
+                                className={`pointer-events-auto flex h-6 w-6 items-center justify-center rounded-full transition ${
+                                  isFav
+                                    ? "opacity-100 hover:scale-110"
+                                    : "opacity-0 hover:scale-110 group-hover:opacity-100"
+                                }`}
+                              >
+                                <Star
+                                  className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
+                                    isFav
+                                      ? "fill-white text-white"
+                                      : "text-white/90"
+                                  }`}
+                                />
+                              </button>
+                            )}
+                          </div>
                         )}
 
                         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 py-2 opacity-0 transition group-hover:opacity-100">
@@ -420,10 +513,13 @@ export function PhotoTimelineView({
                   })}
                 </div>
               ))}
-            </div>
-          </section>
-        );
-      })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ))}
     </div>
   );
 }

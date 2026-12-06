@@ -17,6 +17,8 @@ export interface SyncedFolder {
   display_name: string | null;
   photo_count: number;
   face_count: number;
+  storage_type?: "internal" | "external";
+  is_connected?: boolean;
   last_synced_at: string;
   created_at: string;
   updated_at?: string;
@@ -25,6 +27,7 @@ export interface SyncedFolder {
 export interface LibraryStats {
   photo_count: number;
   face_count: number;
+  missing_previews?: number;
   synced_folders: SyncedFolder[];
   scan: ScanProgress;
 }
@@ -35,7 +38,7 @@ export interface ReferenceFace {
   det_score: number;
 }
 
-export interface MatchedFaceBox {
+interface MatchedFaceBox {
   ref_index: number;
   bbox: [number, number, number, number];
   similarity: number;
@@ -74,6 +77,7 @@ export interface SearchMatch {
   dpi_y?: number | null;
   orientation?: number | null;
   is_favorite?: boolean;
+  storage_type?: "internal" | "external";
   bbox: [number, number, number, number];
   bboxes?: [number, number, number, number][];
   matched_faces?: MatchedFaceBox[];
@@ -103,7 +107,7 @@ export interface FaceColorStyle {
   hex: string;
 }
 
-export interface MatchedPersonSummary {
+interface MatchedPersonSummary {
   ref_index: number;
   person_id: number;
   name: string;
@@ -131,4 +135,26 @@ export interface AllPhotosResponse {
   limit: number;
   offset: number;
   has_more: boolean;
+}
+
+export interface FolderTreeNode {
+  name: string;
+  path: string;
+  relative_path: string;
+  direct_images: number;
+  total_images: number;
+  synced_direct: number;
+  synced_total: number;
+  children: FolderTreeNode[];
+}
+
+export interface FolderTreePreview {
+  folder_path: string;
+  storage_type: "internal" | "external";
+  total_images: number;
+  synced_images: number;
+  pending_images: number;
+  total_subfolders: number;
+  truncated: boolean;
+  tree: FolderTreeNode;
 }

@@ -1,6 +1,6 @@
 import asyncio
+import json
 import os
-import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +15,7 @@ from app.services.image_loader import (
     extract_photo_metadata,
     load_pil_image,
     pil_to_bgr,
+    save_smart_preview,
     save_thumbnail,
 )
 
@@ -41,10 +42,17 @@ class ScanProgress:
 class FolderIndexer:
     """Manages incremental N-parallel recursive folder scanning and SSE progress."""
 
-    def __init__(self, db: Database, engine: FaceEngine, thumb_dir: Path) -> None:
+    def __init__(
+        self,
+        db: Database,
+        engine: FaceEngine,
+        thumb_dir: Path,
+        preview_dir: Path | None = None,
+    ) -> None:
         self.db = db
         self.engine = engine
         self.thumb_dir = thumb_dir
+        self.preview_dir = preview_dir or (thumb_dir.parent / "previews")
         self.progress = ScanProgress()
         self._subscribers: set[asyncio.Queue[dict]] = set()
         self._task: asyncio.Task | None = None
@@ -108,6 +116,116 @@ class FolderIndexer:
             self._emit()
         return self.progress
 
+    async def start_preview_backfill(
+        self,
+        folder_id: int | None = None,
+        concurrency: int | None = None,
+    ) -> ScanProgress:
+        if self.is_running:
+            return self.progress
+
+        batch_size = max(1, min(int(concurrency or settings.sync_concurrency), 16))
+        self._cancel_event.clear()
+        self.progress = ScanProgress(
+            status="running",
+            folder_path=None,
+            message="Checking for missing smart previews...",
+        )
+        self._emit()
+        self._task = asyncio.create_task(
+            self._run_preview_backfill(folder_id=folder_id, batch_size=batch_size)
+        )
+        return self.progress
+
+    async def _run_preview_backfill(
+        self,
+        folder_id: int | None = None,
+        batch_size: int = 4,
+    ) -> None:
+        try:
+            self.preview_dir.mkdir(parents=True, exist_ok=True)
+            photos = await asyncio.to_thread(
+                self.db.get_photos_for_preview_backfill, folder_id
+            )
+            self.progress.total = len(photos)
+            self._emit()
+
+            pending: list[dict] = []
+            offline_missing = 0
+            for photo in photos:
+                pid = int(photo["id"])
+                preview_path = self.preview_dir / f"{pid}.webp"
+                if preview_path.exists():
+                    self.progress.skipped += 1
+                    self.progress.processed += 1
+                    continue
+                if not Path(photo["path"]).exists():
+                    offline_missing += 1
+                    self.progress.errors += 1
+                    self.progress.processed += 1
+                    continue
+                pending.append(photo)
+
+            if self.progress.skipped > 0 or offline_missing > 0:
+                self._emit()
+
+            def _build_one(photo: dict) -> None:
+                src = Path(photo["path"])
+                dest = self.preview_dir / f"{int(photo['id'])}.webp"
+                pil_img = load_pil_image(src)
+                save_smart_preview(
+                    pil_img,
+                    dest,
+                    settings.preview_max_size,
+                    settings.preview_webp_quality,
+                )
+
+            for idx in range(0, len(pending), batch_size):
+                if self._cancel_event.is_set():
+                    self.progress.status = "cancelled"
+                    self.progress.current_file = None
+                    self.progress.message = (
+                        f"Preview generation cancelled at {self.progress.processed}/{self.progress.total} "
+                        f"({self.progress.indexed_new} generated, {self.progress.skipped} existing)."
+                    )
+                    self._emit()
+                    return
+
+                chunk = pending[idx : idx + batch_size]
+                self.progress.current_file = (
+                    f"{chunk[0]['filename']} (+{len(chunk) - 1})"
+                    if len(chunk) > 1
+                    else chunk[0]["filename"]
+                )
+                self._emit()
+
+                results = await asyncio.gather(
+                    *(asyncio.to_thread(_build_one, p) for p in chunk),
+                    return_exceptions=True,
+                )
+                for res in results:
+                    if isinstance(res, Exception):
+                        self.progress.errors += 1
+                    else:
+                        self.progress.indexed_new += 1
+                    self.progress.processed += 1
+
+                self._emit()
+                await asyncio.sleep(0)
+
+            self.progress.status = "completed"
+            self.progress.current_file = None
+            self.progress.message = (
+                f"Smart Previews ready: {self.progress.indexed_new} generated, "
+                f"{self.progress.skipped} already existed"
+                + (f", {offline_missing} offline/unreachable." if offline_missing else ".")
+            )
+            self._emit()
+        except Exception as exc:
+            self.progress.status = "error"
+            self.progress.message = str(exc)
+            self._emit()
+
     async def _run_scan(
         self, target: Path, force: bool = False, batch_size: int = 4
     ) -> None:
@@ -142,7 +260,10 @@ class FolderIndexer:
                     and abs(existing[path_str][1] - mtime) < 1e-6
                 ):
                     photo_id = existing[path_str][0]
-                    if (self.thumb_dir / f"{photo_id}.jpg").exists():
+                    if (
+                        (self.thumb_dir / f"{photo_id}.jpg").exists()
+                        and (self.preview_dir / f"{photo_id}.webp").exists()
+                    ):
                         self.progress.skipped += 1
                         self.progress.processed += 1
                         continue
@@ -210,7 +331,17 @@ class FolderIndexer:
                                 settings.thumbnail_max_size,
                             )
                             for pid, item in zip(photo_ids, valid_items)
-                        )
+                        ),
+                        *(
+                            asyncio.to_thread(
+                                save_smart_preview,
+                                item["pil_img"],
+                                self.preview_dir / f"{pid}.webp",
+                                settings.preview_max_size,
+                                settings.preview_webp_quality,
+                            )
+                            for pid, item in zip(photo_ids, valid_items)
+                        ),
                     )
                     for item in valid_items:
                         self.progress.indexed_new += 1
@@ -232,6 +363,9 @@ class FolderIndexer:
                     thumb = self.thumb_dir / f"{pid}.jpg"
                     if thumb.exists():
                         thumb.unlink(missing_ok=True)
+                    preview = self.preview_dir / f"{pid}.webp"
+                    if preview.exists():
+                        preview.unlink(missing_ok=True)
 
             await asyncio.to_thread(
                 self.db.update_synced_folder_counts, folder_id
@@ -304,8 +438,6 @@ class FolderIndexer:
         }
 
     async def event_stream(self) -> AsyncIterator[str]:
-        import json
-
         queue = self.subscribe()
         try:
             yield f"data: {json.dumps(self.progress.to_dict())}\n\n"

@@ -10,35 +10,35 @@ import {
 } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   Check,
   ChevronDown,
-  Download,
   Folder,
   FolderSync,
+  HardDrive,
   Images,
+  Laptop,
   Loader2,
   Search,
   Star,
-  Trash2,
   X,
 } from "lucide-react";
 import { ConfirmDeleteModal } from "@/components/ConfirmDeleteModal";
 import { PageTransition } from "@/components/PageTransition";
 import { PhotoLightbox } from "@/components/PhotoLightbox";
 import { PhotoTimelineView } from "@/components/PhotoTimelineView";
+import { SelectionDock } from "@/components/SelectionDock";
 import { Sidebar } from "@/components/Sidebar";
+import { usePhotoActions } from "@/hooks/usePhotoActions";
 import {
-  bulkDeletePhotos,
-  bulkSetFavorite,
-  downloadPhotosZip,
   fetchAllPhotos,
   fetchStats,
-  togglePhotoFavorite,
+  getCachedPhotos,
+  getCachedStats,
 } from "@/lib/api";
+import type { SyncedPhotosViewProps } from "@/types/components";
 import type {
   LibraryStats,
   SearchMatch,
@@ -55,11 +55,7 @@ function getFolderLabel(folder: SyncedFolder): string {
   return parts[parts.length - 1] || folder.folder_path;
 }
 
-export function SyncedPhotosView({
-  mode,
-}: {
-  mode: "gallery" | "favorites";
-}): JSX.Element {
+export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
   const isFavorites = mode === "favorites";
   const router = useRouter();
   const pathname = usePathname();
@@ -71,6 +67,11 @@ export function SyncedPhotosView({
   const folderParam = searchParams.get("folder");
   const selectedFolderId =
     folderParam && /^\d+$/.test(folderParam) ? Number(folderParam) : null;
+  const storageParam = searchParams.get("storage");
+  const selectedStorageType: "internal" | "external" | null =
+    storageParam === "internal" || storageParam === "external"
+      ? storageParam
+      : null;
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [stats, setStats] = useState<LibraryStats | null>(null);
@@ -80,14 +81,38 @@ export function SyncedPhotosView({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [folderQuery, setFolderQuery] = useState("");
 
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
-  const [downloadingZip, setDownloadingZip] = useState(false);
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
+  const {
+    selectedIds,
+    setSelectedIds,
+    selectedCount,
+    downloadingZip,
+    deleteModalOpen,
+    setDeleteModalOpen,
+    isDeleting,
+    handleToggleSelect,
+    handleToggleSelectGroup,
+    handleToggleFavorite,
+    handleBulkFavorite,
+    handleBulkDownloadZip,
+    handleConfirmBulkDelete,
+  } = usePhotoActions({
+    setPhotos,
+    setError,
+    setNotice,
+    removeOnUnfavorite: isFavorites,
+    onUnfavoriteCountChange: (delta) =>
+      setTotal((t) => Math.max(0, t + delta)),
+    onDeleted: async (deletedCount) => {
+      setTotal((t) => Math.max(0, t - deletedCount));
+      const freshStats = await fetchStats().catch(() => null);
+      if (freshStats) setStats(freshStats);
+    },
+  });
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const folderMenuRef = useRef<HTMLDivElement>(null);
@@ -121,11 +146,41 @@ export function SyncedPhotosView({
     [pathname, router, searchParams]
   );
 
+  const handleStorageChange = useCallback(
+    (nextStorage: "" | "internal" | "external") => {
+      const params = new URLSearchParams(searchParams.toString());
+      if (nextStorage) {
+        params.set("storage", nextStorage);
+      } else {
+        params.delete("storage");
+      }
+      router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
+
   useEffect(() => {
     let cancelled = false;
 
     async function loadInitial() {
-      setLoading(true);
+      const cachedStats = getCachedStats();
+      if (cachedStats) setStats(cachedStats);
+      const cached = getCachedPhotos({
+        limit: PAGE_SIZE,
+        offset: 0,
+        order: sortOrder,
+        folderId: selectedFolderId,
+        favoritesOnly: isFavorites,
+        storageType: selectedStorageType,
+      });
+      if (cached) {
+        setPhotos(cached.photos);
+        setTotal(cached.total);
+        setHasMore(cached.has_more);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
       setError(null);
       setSelectedIds(new Set());
       try {
@@ -137,8 +192,8 @@ export function SyncedPhotosView({
             order: sortOrder,
             folderId: selectedFolderId,
             favoritesOnly: isFavorites,
+            storageType: selectedStorageType,
           }),
-          new Promise((resolve) => setTimeout(resolve, 350)),
         ]);
         if (cancelled) return;
         if (statsData) setStats(statsData);
@@ -159,7 +214,7 @@ export function SyncedPhotosView({
     return () => {
       cancelled = true;
     };
-  }, [sortOrder, selectedFolderId, isFavorites]);
+  }, [sortOrder, selectedFolderId, isFavorites, selectedStorageType]);
 
   const loadMore = useCallback(async () => {
     if (loading || loadingMoreRef.current || !hasMore) return;
@@ -172,6 +227,7 @@ export function SyncedPhotosView({
         order: sortOrder,
         folderId: selectedFolderId,
         favoritesOnly: isFavorites,
+        storageType: selectedStorageType,
       });
       setPhotos((prev) => {
         const seen = new Set(prev.map((p) => p.photo_id));
@@ -247,122 +303,6 @@ export function SyncedPhotosView({
     };
   }, [folderMenuOpen]);
 
-  const handleToggleFavorite = useCallback(
-    async (photoId: number, nextFav: boolean) => {
-      // Optimistic update
-      setPhotos((prev) => {
-        if (isFavorites && !nextFav) {
-          return prev.filter((p) => p.photo_id !== photoId);
-        }
-        return prev.map((p) =>
-          p.photo_id === photoId ? { ...p, is_favorite: nextFav } : p
-        );
-      });
-      if (isFavorites && !nextFav) {
-        setTotal((t) => Math.max(0, t - 1));
-      }
-      try {
-        await togglePhotoFavorite(photoId, nextFav);
-      } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Failed to update favorite"
-        );
-      }
-    },
-    [isFavorites]
-  );
-
-  const handleToggleSelect = useCallback((photoId: number) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(photoId)) {
-        next.delete(photoId);
-      } else {
-        next.add(photoId);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleToggleSelectGroup = useCallback((groupIds: number[]) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      const allSelected =
-        groupIds.length > 0 && groupIds.every((id) => next.has(id));
-      if (allSelected) {
-        groupIds.forEach((id) => next.delete(id));
-      } else {
-        groupIds.forEach((id) => next.add(id));
-      }
-      return next;
-    });
-  }, []);
-
-  async function handleBulkDownloadZip() {
-    if (selectedIds.size === 0 || downloadingZip) return;
-    setDownloadingZip(true);
-    setError(null);
-    try {
-      await downloadPhotosZip(Array.from(selectedIds));
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to download ZIP archive"
-      );
-    } finally {
-      setDownloadingZip(false);
-    }
-  }
-
-  async function handleBulkFavorite(nextFav: boolean) {
-    if (selectedIds.size === 0) return;
-    const ids = Array.from(selectedIds);
-    setError(null);
-    try {
-      await bulkSetFavorite(ids, nextFav);
-      setPhotos((prev) => {
-        if (isFavorites && !nextFav) {
-          return prev.filter((p) => !selectedIds.has(p.photo_id));
-        }
-        return prev.map((p) =>
-          selectedIds.has(p.photo_id) ? { ...p, is_favorite: nextFav } : p
-        );
-      });
-      if (isFavorites && !nextFav) {
-        setTotal((t) => Math.max(0, t - ids.length));
-        setSelectedIds(new Set());
-      }
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to update favorites"
-      );
-    }
-  }
-
-  async function handleConfirmBulkDelete() {
-    if (selectedIds.size === 0 || isDeleting) return;
-    setIsDeleting(true);
-    setError(null);
-    try {
-      const ids = Array.from(selectedIds);
-      const res = await bulkDeletePhotos(ids);
-      const deletedSet = new Set(res.deleted_ids);
-      setPhotos((prev) => prev.filter((p) => !deletedSet.has(p.photo_id)));
-      setTotal((t) => Math.max(0, t - res.deleted_count));
-      setSelectedIds(new Set());
-      setDeleteModalOpen(false);
-      const freshStats = await fetchStats().catch(() => null);
-      if (freshStats) setStats(freshStats);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to delete selected photos"
-      );
-    } finally {
-      setIsDeleting(false);
-    }
-  }
-
-  const selectedCount = selectedIds.size;
-
   return (
     <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100 lg:flex-row">
       <Sidebar
@@ -395,6 +335,39 @@ export function SyncedPhotosView({
                   {total.toLocaleString()}{" "}
                   {total === 1 ? "photo" : "photos"}
                 </span>
+
+                <div
+                  role="group"
+                  aria-label="Filter by storage type"
+                  className="inline-flex items-center rounded-xl border border-white/[0.08] bg-zinc-950/80 p-0.5 text-xs"
+                >
+                  {(
+                    [
+                      { key: "", label: "All", icon: null },
+                      { key: "internal", label: "Internal", icon: Laptop },
+                      { key: "external", label: "External", icon: HardDrive },
+                    ] as const
+                  ).map(({ key, label, icon: Icon }) => {
+                    const active =
+                      (key === "" && selectedStorageType === null) ||
+                      key === selectedStorageType;
+                    return (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => handleStorageChange(key)}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                          active
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {Icon && <Icon className="h-3 w-3" />}
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
 
                 {syncedFolders.length > 1 && (
                   <div ref={folderMenuRef} className="relative">
@@ -541,6 +514,20 @@ export function SyncedPhotosView({
               </div>
             )}
 
+            {notice && (
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-800/60 bg-amber-950/40 px-4 py-2.5 text-xs text-amber-200">
+                <span>{notice}</span>
+                <button
+                  type="button"
+                  onClick={() => setNotice(null)}
+                  className="rounded p-0.5 text-amber-300/80 hover:bg-amber-900/40 hover:text-amber-100"
+                  aria-label="Dismiss notice"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
             {loading ? (
               <div className="space-y-7">
                 {[
@@ -644,79 +631,22 @@ export function SyncedPhotosView({
         </PageTransition>
       </main>
 
-      {/* Floating Glassmorphic Selection Dock */}
-      <AnimatePresence>
-        {selectedCount > 0 && (
-          <motion.div
-            initial={{ opacity: 0, y: 24, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 20, scale: 0.96 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="fixed bottom-6 left-1/2 z-40 -translate-x-1/2 px-4"
-          >
-            <div className="flex items-center gap-2 rounded-full border border-white/[0.12] bg-[#141417]/85 px-3 py-2 shadow-[0_20px_50px_rgba(0,0,0,0.75)] ring-1 ring-white/[0.06] backdrop-blur-2xl">
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/25 bg-sky-500/15 px-3 py-1 text-xs font-semibold text-sky-300">
-                <span className="font-mono">{selectedCount}</span>
-                <span>selected</span>
-              </div>
-
-              <span className="mx-0.5 h-5 w-px bg-white/[0.1]" />
-
-              <button
-                type="button"
-                onClick={() => void handleBulkFavorite(!isFavorites)}
-                className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
-              >
-                <Star
-                  className={`h-3.5 w-3.5 ${
-                    isFavorites
-                      ? "text-zinc-400"
-                      : "fill-amber-300 text-amber-300"
-                  }`}
-                />
-                <span>{isFavorites ? "Unfavorite" : "Favorite"}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={downloadingZip}
-                onClick={() => void handleBulkDownloadZip()}
-                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-500/25 transition hover:bg-emerald-400 disabled:opacity-50"
-              >
-                {downloadingZip ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {downloadingZip ? "Preparing ZIP..." : "Download ZIP"}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDeleteModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/15 hover:text-rose-200"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Delete</span>
-              </button>
-
-              <span className="mx-0.5 h-5 w-px bg-white/[0.1]" />
-
-              <button
-                type="button"
-                onClick={() => setSelectedIds(new Set())}
-                title="Clear selection"
-                aria-label="Clear selection"
-                className="rounded-full p-1.5 text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <SelectionDock
+        selectedCount={selectedCount}
+        allSelected={
+          photos.length > 0 &&
+          photos.every((p) => selectedIds.has(p.photo_id))
+        }
+        isFavoritesMode={isFavorites}
+        downloadingZip={downloadingZip}
+        onToggleSelectAll={() =>
+          handleToggleSelectGroup(photos.map((p) => p.photo_id))
+        }
+        onBulkFavorite={(nextFav) => void handleBulkFavorite(nextFav)}
+        onBulkDownloadZip={() => void handleBulkDownloadZip()}
+        onRequestDelete={() => setDeleteModalOpen(true)}
+        onClearSelection={() => setSelectedIds(new Set())}
+      />
 
       <PhotoLightbox
         matches={photos}

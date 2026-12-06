@@ -923,3 +923,154 @@ def test_favorites_zip_download_and_bulk_delete(
         remaining = client.get("/api/photos").json()
         assert remaining["total"] == 1
         assert remaining["photos"][0]["filename"] == "two.png"
+
+
+def test_smart_preview_offline_zip_jpg_and_storage_type(
+    tmp_path: Path, test_schema: str
+) -> None:
+    import zipfile
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p1 = photos_dir / "offline_test.png"
+    _make_png(p1, (230, 20, 20))
+
+    thumb_dir = tmp_path / "thumbs"
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=thumb_dir,
+        engine=MockFaceEngine(),
+    )
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(100):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        photos = client.get("/api/photos?storage_type=internal").json()["photos"]
+        assert len(photos) == 1
+        assert photos[0]["storage_type"] == "internal"
+        pid = photos[0]["photo_id"]
+
+        # Verify smart preview WebP was generated
+        preview_file = tmp_path / "previews" / f"{pid}.webp"
+        assert preview_file.exists()
+
+        # Simulate external drive unplugged by deleting source file from disk
+        p1.unlink()
+
+        # Lightbox image endpoint should serve the WebP smart preview
+        img_res = client.get(f"/api/images/{pid}")
+        assert img_res.status_code == 200
+        assert img_res.headers["content-type"] == "image/webp"
+        assert img_res.headers["x-kwikpic-source"] == "preview"
+
+        # Offline ZIP download should convert preview to .jpg
+        zip_res = client.post("/api/photos/download-zip", json={"photo_ids": [pid]})
+        assert zip_res.status_code == 200
+        assert zip_res.headers["x-kwikpic-offline-previews"] == "1"
+        with zipfile.ZipFile(io.BytesIO(zip_res.content), "r") as zf:
+            assert zf.namelist() == ["offline_test.jpg"]
+
+        # Verify /Volumes/... classification helper
+        from app.db import Database
+
+        assert Database._detect_storage_type("/Volumes/DISHEN/PHOTO") == "external"
+        assert Database._detect_storage_type("/Users/dishen/Photos") == "internal"
+
+
+def test_preview_folder_tree(tmp_path: Path, test_schema: str) -> None:
+    root_dir = tmp_path / "event"
+    sub_a = root_dir / "Haldi"
+    sub_b = root_dir / "Reception"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+
+    _make_png(root_dir / "cover.png", (200, 30, 30))
+    _make_png(sub_a / "h1.png", (30, 200, 30))
+    _make_png(sub_a / "h2.png", (30, 30, 200))
+    _make_png(sub_b / "r1.png", (200, 200, 30))
+    (sub_b / "notes.txt").write_text("ignore me")
+
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=tmp_path / "thumbs",
+        engine=MockFaceEngine(),
+    )
+
+    with TestClient(app) as client:
+        # Before syncing, all 4 images are new/pending
+        res = client.get("/api/folders/preview-tree", params={"folder_path": str(root_dir)})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total_images"] == 4
+        assert body["synced_images"] == 0
+        assert body["pending_images"] == 4
+        assert body["total_subfolders"] == 2
+        assert body["tree"]["direct_images"] == 1
+        assert body["tree"]["total_images"] == 4
+        children = {c["name"]: c for c in body["tree"]["children"]}
+        assert children["Haldi"]["total_images"] == 2
+        assert children["Reception"]["total_images"] == 1
+
+        # Sync the folder, then verify synced_images updates to 4
+        client.post("/api/index", json={"folder_path": str(root_dir)})
+        for _ in range(50):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        res_after = client.get("/api/folders/preview-tree", params={"folder_path": str(root_dir)})
+        assert res_after.status_code == 200
+        after = res_after.json()
+        assert after["synced_images"] == 4
+        assert after["pending_images"] == 0
+
+
+def test_generate_missing_previews_without_face_redetection(
+    tmp_path: Path, test_schema: str
+) -> None:
+    photos_dir = tmp_path / "internal_photos"
+    photos_dir.mkdir()
+    _make_png(photos_dir / "a.png", (180, 40, 40))
+    _make_png(photos_dir / "b.png", (40, 180, 40))
+
+    thumb_dir = tmp_path / "thumbs"
+    preview_dir = tmp_path / "previews"
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=thumb_dir,
+        engine=MockFaceEngine(),
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(50):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        photos = client.get("/api/photos").json()["photos"]
+        assert len(photos) == 2
+        pid_a = photos[0]["photo_id"]
+        preview_a = preview_dir / f"{pid_a}.webp"
+        assert preview_a.exists()
+
+        # Simulate pre-existing synced photo missing its .webp smart preview
+        preview_a.unlink()
+        assert client.get("/api/stats", params={"fresh": "true"}).json()["missing_previews"] == 1
+
+        gen_res = client.post("/api/previews/generate", json={"concurrency": 2})
+        assert gen_res.status_code == 200
+        for _ in range(50):
+            st = client.get("/api/stats").json()
+            if st["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        assert preview_a.exists()
+        st_done = client.get("/api/stats").json()
+        assert st_done["missing_previews"] == 0
+        assert st_done["scan"]["indexed_new"] == 1
+        assert st_done["scan"]["skipped"] == 1

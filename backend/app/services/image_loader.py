@@ -400,6 +400,16 @@ def save_thumbnail(img: Image.Image, dest: Path, max_size: int = 480) -> None:
     thumb.save(dest, format="JPEG", quality=85, optimize=True)
 
 
+def save_smart_preview(
+    img: Image.Image, dest: Path, max_size: int = 2048, quality: int = 85
+) -> None:
+    """Save a local 2048px WebP smart preview for offline viewing & fallback downloads."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    preview = img.copy()
+    preview.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    preview.save(dest, format="WEBP", quality=quality, method=4)
+
+
 def save_face_avatar(
     img: Image.Image, bbox: list[float], dest: Path, size: int = 320
 ) -> None:

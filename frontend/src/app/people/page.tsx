@@ -12,6 +12,8 @@ import {
   deletePerson,
   fetchPeople,
   fetchStats,
+  getCachedPeople,
+  getCachedStats,
   personAvatarUrl,
   renamePerson,
   togglePersonPin,
@@ -35,13 +37,20 @@ export default function PeoplePage(): JSX.Element {
   const [creatingGroup, setCreatingGroup] = useState(false);
 
   const loadData = useCallback(async () => {
-    setLoading(true);
+    const cachedStats = getCachedStats();
+    const cachedPeople = getCachedPeople();
+    if (cachedStats) setStats(cachedStats);
+    if (cachedPeople) {
+      setPeople(cachedPeople);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [statsData, peopleData] = await Promise.all([
         fetchStats().catch(() => null),
         fetchPeople(),
-        new Promise((resolve) => setTimeout(resolve, 350)),
       ]);
       if (statsData) setStats(statsData);
       setPeople(peopleData);

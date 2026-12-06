@@ -8,12 +8,18 @@ import {
   Copy,
   Download,
   FolderOpen,
+  Loader2,
   MapPin,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { fullImageUrl, revealInFinder } from "@/lib/api";
+import {
+  fullImageUrl,
+  previewImageUrl,
+  revealInFinder,
+  thumbnailUrl,
+} from "@/lib/api";
 import type { PhotoLightboxProps } from "@/types/components";
 
 const MIN_ZOOM = 1;
@@ -31,6 +37,7 @@ export function PhotoLightbox({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [loadedPhotoId, setLoadedPhotoId] = useState<number | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -121,10 +128,18 @@ export function PhotoLightbox({
     [zoomToPoint]
   );
 
-  // Reset zoom/pan when switching photos
+  // Reset zoom/pan when switching photos & preload adjacent previews
   useEffect(() => {
     resetZoom();
-  }, [activeIndex, resetZoom]);
+    if (activeIndex === null) return;
+    const neighbors = [matches[activeIndex - 1], matches[activeIndex + 1]];
+    for (const neighbor of neighbors) {
+      if (neighbor) {
+        const preloader = new window.Image();
+        preloader.src = previewImageUrl(neighbor.photo_id);
+      }
+    }
+  }, [activeIndex, matches, resetZoom]);
 
   // Native non-passive wheel listener for smooth zoom-to-cursor & trackpad pinch
   useEffect(() => {
@@ -319,19 +334,66 @@ export function PhotoLightbox({
         onDoubleClick={handleDoubleClick}
         onMouseDown={handleMouseDown}
       >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          ref={imgRef}
-          src={fullImageUrl(match.photo_id)}
-          alt={match.filename}
-          draggable={false}
-          onClick={(e) => e.stopPropagation()}
-          className="max-h-screen max-w-screen object-contain transition-transform duration-150 ease-out"
+        <div
+          className="relative flex items-center justify-center"
           style={{
             transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
             transitionProperty: isDragging ? "none" : "transform",
           }}
-        />
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Instant 0ms cached thumbnail base layer (stays opaque underneath to prevent black bleed/flicker) */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={thumbnailUrl(match.photo_id)}
+            alt={match.filename}
+            draggable={false}
+            className="max-h-screen max-w-screen object-contain"
+            style={{
+              width:
+                match.width > 0 && match.height > 0
+                  ? `min(100vw, calc(100vh * ${match.width / match.height}))`
+                  : undefined,
+              height:
+                match.width > 0 && match.height > 0
+                  ? `min(100vh, calc(100vw * ${match.height / match.width}))`
+                  : undefined,
+            }}
+          />
+
+          {/* High-res 2048px smart preview / full-res layer */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            ref={imgRef}
+            key={match.photo_id}
+            src={previewImageUrl(match.photo_id)}
+            alt={match.filename}
+            draggable={false}
+            decoding="async"
+            onLoad={(e) => {
+              const el = e.currentTarget;
+              const pid = match.photo_id;
+              if (typeof el.decode === "function") {
+                void el
+                  .decode()
+                  .catch(() => {})
+                  .finally(() => setLoadedPhotoId(pid));
+              } else {
+                setLoadedPhotoId(pid);
+              }
+            }}
+            className={`absolute inset-0 m-auto max-h-screen max-w-screen object-contain transition-opacity duration-150 ease-out ${
+              loadedPhotoId === match.photo_id ? "opacity-100" : "opacity-0"
+            }`}
+          />
+
+          {loadedPhotoId !== match.photo_id && (
+            <div className="pointer-events-none absolute bottom-5 right-5 inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/70 px-2.5 py-1 text-[11px] text-zinc-200 backdrop-blur-md">
+              <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+              <span>Enhancing...</span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Top Gradient Bar */}

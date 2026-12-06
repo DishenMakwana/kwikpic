@@ -1,5 +1,6 @@
 import type {
   AllPhotosResponse,
+  FolderTreePreview,
   LibraryStats,
   Person,
   PersonTimelineResponse,
@@ -7,12 +8,83 @@ import type {
   SearchResponse,
 } from "@/types/face-search";
 
-export async function fetchStats(): Promise<LibraryStats> {
-  const res = await fetch("/api/stats", { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error("Failed to load library stats");
+const CACHE_TTL_MS = 30_000;
+const memoryCache = new Map<string, { ts: number; data: unknown }>();
+let inflightStats: Promise<LibraryStats> | null = null;
+
+function readCache<T>(key: string): T | null {
+  const mem = memoryCache.get(key);
+  if (mem) {
+    if (Date.now() - mem.ts < CACHE_TTL_MS) {
+      return mem.data as T;
+    }
+    memoryCache.delete(key);
   }
-  return res.json();
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(`kwikpic_cache:${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts: number; data: T };
+    if (Date.now() - parsed.ts < CACHE_TTL_MS) {
+      memoryCache.set(key, parsed);
+      return parsed.data;
+    }
+    window.sessionStorage.removeItem(`kwikpic_cache:${key}`);
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCache<T>(key: string, data: T): void {
+  const entry = { ts: Date.now(), data };
+  memoryCache.set(key, entry);
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(`kwikpic_cache:${key}`, JSON.stringify(entry));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function invalidateCache(prefix?: string): void {
+  for (const key of Array.from(memoryCache.keys())) {
+    if (!prefix || key.startsWith(prefix)) {
+      memoryCache.delete(key);
+    }
+  }
+  if (typeof window === "undefined") return;
+  try {
+    const fullPrefix = prefix ? `kwikpic_cache:${prefix}` : "kwikpic_cache:";
+    for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith(fullPrefix)) {
+        window.sessionStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getCachedStats(): LibraryStats | null {
+  return readCache<LibraryStats>("stats");
+}
+
+export async function fetchStats(): Promise<LibraryStats> {
+  if (inflightStats) return inflightStats;
+  inflightStats = (async () => {
+    const res = await fetch("/api/stats", { cache: "no-store" });
+    if (!res.ok) {
+      throw new Error("Failed to load library stats");
+    }
+    const data = (await res.json()) as LibraryStats;
+    writeCache("stats", data);
+    return data;
+  })().finally(() => {
+    inflightStats = null;
+  });
+  return inflightStats;
 }
 
 export async function startFolderScan(
@@ -34,6 +106,8 @@ export async function startFolderScan(
       `Backend API error (${res.status}). Ensure the Python backend is running on http://127.0.0.1:8000.`
     );
   }
+  invalidateCache("stats");
+  invalidateCache("photos:");
   return res.json();
 }
 
@@ -179,6 +253,10 @@ export function fullImageUrl(photoId: number): string {
   return `/api/images/${photoId}`;
 }
 
+export function previewImageUrl(photoId: number): string {
+  return `/api/images/${photoId}?prefer_preview=true`;
+}
+
 export async function revealInFinder(photoId: number): Promise<void> {
   const res = await fetch(`/api/photos/${photoId}/reveal`, {
     method: "POST",
@@ -186,6 +264,16 @@ export async function revealInFinder(photoId: number): Promise<void> {
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to open in Finder");
+  }
+}
+
+export async function revealFolderInFinder(folderId: number): Promise<void> {
+  const res = await fetch(`/api/folders/${folderId}/reveal`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to open folder in Finder");
   }
 }
 
@@ -202,6 +290,7 @@ export async function renameSyncedFolder(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to rename folder");
   }
+  invalidateCache("stats");
 }
 
 export async function deleteSyncedFolder(folderId: number): Promise<void> {
@@ -212,6 +301,13 @@ export async function deleteSyncedFolder(folderId: number): Promise<void> {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to delete folder record");
   }
+  invalidateCache();
+}
+
+export function getCachedPeople(threshold?: number): Person[] | null {
+  const key =
+    typeof threshold === "number" ? `people:${threshold}` : "people:default";
+  return readCache<Person[]>(key);
 }
 
 export async function fetchPeople(threshold?: number): Promise<Person[]> {
@@ -224,7 +320,11 @@ export async function fetchPeople(threshold?: number): Promise<Person[]> {
     throw new Error("Failed to load people");
   }
   const data = await res.json();
-  return data.people ?? [];
+  const list = (data.people ?? []) as Person[];
+  const key =
+    typeof threshold === "number" ? `people:${threshold}` : "people:default";
+  writeCache(key, list);
+  return list;
 }
 
 export async function createPerson(
@@ -247,6 +347,7 @@ export async function createPerson(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to save person");
   }
+  invalidateCache("people:");
   return res.json();
 }
 
@@ -263,6 +364,7 @@ export async function createGroupPerson(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to create group");
   }
+  invalidateCache("people:");
   return res.json();
 }
 
@@ -359,6 +461,7 @@ export async function togglePersonPin(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to update pin status");
   }
+  invalidateCache("people:");
   return res.json();
 }
 
@@ -370,10 +473,40 @@ export async function deletePerson(personId: number): Promise<void> {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to delete person");
   }
+  invalidateCache("people:");
 }
 
 export function personAvatarUrl(personId: number): string {
   return `/api/people/${personId}/avatar`;
+}
+
+function photosCacheKey({
+  limit = 200,
+  offset = 0,
+  order = "desc",
+  folderId = null,
+  favoritesOnly = false,
+  storageType = null,
+}: {
+  limit?: number;
+  offset?: number;
+  order?: "asc" | "desc";
+  folderId?: number | null;
+  favoritesOnly?: boolean;
+  storageType?: "internal" | "external" | null;
+} = {}): string {
+  return `photos:${limit}:${offset}:${order}:${folderId ?? "all"}:${favoritesOnly ? "fav" : "all"}:${storageType ?? "all"}`;
+}
+
+export function getCachedPhotos(opts: {
+  limit?: number;
+  offset?: number;
+  order?: "asc" | "desc";
+  folderId?: number | null;
+  favoritesOnly?: boolean;
+  storageType?: "internal" | "external" | null;
+} = {}): AllPhotosResponse | null {
+  return readCache<AllPhotosResponse>(photosCacheKey(opts));
 }
 
 export async function fetchAllPhotos({
@@ -382,12 +515,14 @@ export async function fetchAllPhotos({
   order = "desc",
   folderId = null,
   favoritesOnly = false,
+  storageType = null,
 }: {
   limit?: number;
   offset?: number;
   order?: "asc" | "desc";
   folderId?: number | null;
   favoritesOnly?: boolean;
+  storageType?: "internal" | "external" | null;
 } = {}): Promise<AllPhotosResponse> {
   const params = new URLSearchParams({
     limit: String(limit),
@@ -400,6 +535,9 @@ export async function fetchAllPhotos({
   if (favoritesOnly) {
     params.set("favorites_only", "true");
   }
+  if (storageType) {
+    params.set("storage_type", storageType);
+  }
   const res = await fetch(`/api/photos?${params.toString()}`, {
     cache: "no-store",
   });
@@ -407,7 +545,21 @@ export async function fetchAllPhotos({
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to load synced photos");
   }
-  return res.json();
+  const data = (await res.json()) as AllPhotosResponse;
+  if (offset === 0) {
+    writeCache(
+      photosCacheKey({
+        limit,
+        offset,
+        order,
+        folderId,
+        favoritesOnly,
+        storageType,
+      }),
+      data
+    );
+  }
+  return data;
 }
 
 export async function togglePhotoFavorite(
@@ -423,6 +575,7 @@ export async function togglePhotoFavorite(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to update favorite");
   }
+  invalidateCache("photos:");
   return res.json();
 }
 
@@ -439,10 +592,13 @@ export async function bulkSetFavorite(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to update favorites");
   }
+  invalidateCache("photos:");
   return res.json();
 }
 
-export async function downloadPhotosZip(photoIds: number[]): Promise<void> {
+export async function downloadPhotosZip(
+  photoIds: number[]
+): Promise<{ offlinePreviewCount: number }> {
   const res = await fetch("/api/photos/download-zip", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -452,6 +608,10 @@ export async function downloadPhotosZip(photoIds: number[]): Promise<void> {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to create ZIP archive");
   }
+  const offlinePreviewHeader = res.headers.get("X-KwikPic-Offline-Previews");
+  const offlinePreviewCount = offlinePreviewHeader
+    ? Number.parseInt(offlinePreviewHeader, 10) || 0
+    : 0;
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -461,11 +621,50 @@ export async function downloadPhotosZip(photoIds: number[]): Promise<void> {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+  return { offlinePreviewCount };
+}
+
+export async function generateMissingPreviews({
+  folderId = null,
+  concurrency = 4,
+}: {
+  folderId?: number | null;
+  concurrency?: number;
+} = {}): Promise<ScanProgress> {
+  const res = await fetch("/api/previews/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ folder_id: folderId, concurrency }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to start smart preview generation");
+  }
+  invalidateCache("stats");
+  return res.json();
+}
+
+export async function fetchFolderTreePreview(
+  folderPath: string
+): Promise<FolderTreePreview> {
+  const params = new URLSearchParams({ folder_path: folderPath });
+  const res = await fetch(`/api/folders/preview-tree?${params.toString()}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to inspect folder structure");
+  }
+  return res.json();
 }
 
 export async function bulkDeletePhotos(
   photoIds: number[]
-): Promise<{ deleted_ids: number[]; deleted_count: number }> {
+): Promise<{
+  deleted_ids: number[];
+  deleted_count: number;
+  skipped_offline_count?: number;
+}> {
   const res = await fetch("/api/photos/bulk-delete", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -475,5 +674,6 @@ export async function bulkDeletePhotos(
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to delete photos");
   }
+  invalidateCache();
   return res.json();
 }

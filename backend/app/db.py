@@ -3,6 +3,7 @@ import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -116,7 +117,21 @@ class Database:
                     """
                     ALTER TABLE synced_folders
                     ADD COLUMN IF NOT EXISTS display_name TEXT,
+                    ADD COLUMN IF NOT EXISTS storage_type TEXT NOT NULL DEFAULT 'internal',
                     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    """
+                )
+                conn.execute(
+                    """
+                    UPDATE synced_folders
+                    SET storage_type = CASE
+                        WHEN folder_path LIKE '/Volumes/%%' THEN 'external'
+                        ELSE 'internal'
+                    END
+                    WHERE storage_type IS DISTINCT FROM CASE
+                        WHEN folder_path LIKE '/Volumes/%%' THEN 'external'
+                        ELSE 'internal'
+                    END
                     """
                 )
                 null_folders = conn.execute(
@@ -204,6 +219,7 @@ class Database:
                     ADD COLUMN IF NOT EXISTS dpi_y DOUBLE PRECISION,
                     ADD COLUMN IF NOT EXISTS orientation INTEGER,
                     ADD COLUMN IF NOT EXISTS is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS storage_type TEXT NOT NULL DEFAULT 'internal',
                     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     """
@@ -229,7 +245,23 @@ class Database:
                     "CREATE INDEX IF NOT EXISTS idx_photos_folder_id ON photos(folder_id)"
                 )
                 conn.execute(
+                    """
+                    UPDATE photos
+                    SET storage_type = CASE
+                        WHEN path LIKE '/Volumes/%%' THEN 'external'
+                        ELSE 'internal'
+                    END
+                    WHERE storage_type IS DISTINCT FROM CASE
+                        WHEN path LIKE '/Volumes/%%' THEN 'external'
+                        ELSE 'internal'
+                    END
+                    """
+                )
+                conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_photos_is_favorite ON photos(is_favorite) WHERE is_favorite = TRUE"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_photos_storage_type ON photos(storage_type)"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_photos_taken_at ON photos(taken_at DESC)"
@@ -331,23 +363,29 @@ class Database:
         name = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
         return name or folder_path
 
+    @staticmethod
+    def _detect_storage_type(path_str: str) -> str:
+        return "external" if path_str.startswith("/Volumes/") else "internal"
+
     def get_or_create_synced_folder(
         self, folder_path: str, now: datetime | None = None
     ) -> int:
         ts = now or datetime.now(timezone.utc)
         default_name = self._default_folder_display_name(folder_path)
+        storage_type = self._detect_storage_type(folder_path)
         with self._connect() as conn:
             row = conn.execute(
                 """
-                INSERT INTO synced_folders (folder_path, display_name, last_synced_at, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO synced_folders (folder_path, display_name, storage_type, last_synced_at, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT (folder_path) DO UPDATE SET
                     display_name = COALESCE(NULLIF(BTRIM(synced_folders.display_name), ''), excluded.display_name),
+                    storage_type = excluded.storage_type,
                     last_synced_at = excluded.last_synced_at,
                     updated_at = excluded.updated_at
                 RETURNING id
                 """,
-                (folder_path, default_name, ts, ts, ts),
+                (folder_path, default_name, storage_type, ts, ts, ts),
             ).fetchone()
             return int(row["id"])
 
@@ -379,7 +417,7 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, folder_path, display_name, photo_count, face_count, last_synced_at, created_at, updated_at
+                SELECT id, folder_path, display_name, storage_type, photo_count, face_count, last_synced_at, created_at, updated_at
                 FROM synced_folders
                 ORDER BY last_synced_at DESC
                 """
@@ -387,11 +425,37 @@ class Database:
             result = []
             for r in rows:
                 d = dict(r)
+                d["storage_type"] = d.get("storage_type") or self._detect_storage_type(
+                    str(d["folder_path"])
+                )
+                d["is_connected"] = Path(str(d["folder_path"])).exists()
                 d["last_synced_at"] = self._to_iso(d["last_synced_at"])
                 d["created_at"] = self._to_iso(d["created_at"])
                 d["updated_at"] = self._to_iso(d["updated_at"])
                 result.append(d)
             return result
+
+    def get_synced_folder(self, folder_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, folder_path, display_name, storage_type, photo_count, face_count, last_synced_at, created_at, updated_at
+                FROM synced_folders
+                WHERE id = %s
+                """,
+                (folder_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["storage_type"] = d.get("storage_type") or self._detect_storage_type(
+                str(d["folder_path"])
+            )
+            d["is_connected"] = Path(str(d["folder_path"])).exists()
+            d["last_synced_at"] = self._to_iso(d["last_synced_at"])
+            d["created_at"] = self._to_iso(d["created_at"])
+            d["updated_at"] = self._to_iso(d["updated_at"])
+            return d
 
     def rename_synced_folder(self, folder_id: int, display_name: str) -> dict | None:
         cleaned = display_name.strip()
@@ -435,76 +499,15 @@ class Database:
             rows = conn.execute("SELECT id, path, mtime FROM photos").fetchall()
             return {str(r["path"]): (int(r["id"]), float(r["mtime"])) for r in rows}
 
-    def upsert_photo_faces(
-        self,
-        path: str,
-        filename: str,
-        width: int,
-        height: int,
-        mtime: float,
-        indexed_at: float,
-        faces: list[tuple[list[float], float, np.ndarray]],
-        folder_id: int | None = None,
-        taken_at: float | None = None,
-        file_size: int = 0,
-        camera_make: str | None = None,
-        camera_model: str | None = None,
-        photo_format: str | None = None,
-    ) -> int:
+    def get_synced_paths_under(self, folder_prefix: str) -> set[str]:
+        clean = folder_prefix.rstrip("/")
+        like_pattern = f"{clean}/%" if clean else "%"
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                INSERT INTO photos (
-                    folder_id, path, filename, width, height, mtime,
-                    taken_at, file_size, camera_make, camera_model, format,
-                    face_count, indexed_at
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (path) DO UPDATE SET
-                    folder_id = COALESCE(excluded.folder_id, photos.folder_id),
-                    filename = excluded.filename,
-                    width = excluded.width,
-                    height = excluded.height,
-                    mtime = excluded.mtime,
-                    taken_at = excluded.taken_at,
-                    file_size = excluded.file_size,
-                    camera_make = excluded.camera_make,
-                    camera_model = excluded.camera_model,
-                    format = excluded.format,
-                    face_count = excluded.face_count,
-                    indexed_at = excluded.indexed_at
-                RETURNING id
-                """,
-                (
-                    folder_id,
-                    path,
-                    filename,
-                    width,
-                    height,
-                    mtime,
-                    taken_at if taken_at is not None else mtime,
-                    file_size,
-                    camera_make,
-                    camera_model,
-                    photo_format,
-                    len(faces),
-                    indexed_at,
-                ),
-            ).fetchone()
-            photo_id = int(row["id"])
-            conn.execute("DELETE FROM faces WHERE photo_id = %s", (photo_id,))
-
-            for bbox, det_score, embedding in faces:
-                vec = np.asarray(embedding, dtype=np.float32)
-                conn.execute(
-                    """
-                    INSERT INTO faces (photo_id, bbox_json, det_score, embedding)
-                    VALUES (%s, %s, %s, %s)
-                    """,
-                    (photo_id, json.dumps(bbox), float(det_score), vec.tobytes()),
-                )
-        self.invalidate_face_cache()
-        return photo_id
+            rows = conn.execute(
+                "SELECT path FROM photos WHERE path = %s OR path LIKE %s",
+                (clean, like_pattern),
+            ).fetchall()
+            return {str(r["path"]) for r in rows}
 
     def batch_upsert_photo_faces(
         self,
@@ -528,7 +531,7 @@ class Database:
                         gps_latitude, gps_longitude, gps_altitude,
                         offset_time, software, artist, copyright, description,
                         color_space, dpi_x, dpi_y, orientation,
-                        face_count, indexed_at, created_at, updated_at
+                        storage_type, face_count, indexed_at, created_at, updated_at
                     )
                     VALUES (
                         %s, %s, %s, %s, %s, %s,
@@ -538,10 +541,11 @@ class Database:
                         %s, %s, %s,
                         %s, %s, %s, %s, %s,
                         %s, %s, %s, %s,
-                        %s, %s, %s, %s
+                        %s, %s, %s, %s, %s
                     )
                     ON CONFLICT (path) DO UPDATE SET
                         folder_id = COALESCE(excluded.folder_id, photos.folder_id),
+                        storage_type = excluded.storage_type,
                         filename = excluded.filename,
                         width = excluded.width,
                         height = excluded.height,
@@ -610,6 +614,7 @@ class Database:
                         item.get("dpi_x"),
                         item.get("dpi_y"),
                         item.get("orientation"),
+                        self._detect_storage_type(str(item["path"])),
                         len(faces),
                         item["indexed_at"],
                         item["indexed_at"],
@@ -679,7 +684,7 @@ class Database:
             return []
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, path, filename, folder_id FROM photos WHERE id = ANY(%s)",
+                "SELECT id, path, filename, folder_id, storage_type FROM photos WHERE id = ANY(%s)",
                 (photo_ids,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -715,6 +720,32 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_all_photo_ids(self) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id FROM photos").fetchall()
+            return [int(r["id"]) for r in rows]
+
+    def get_photos_for_preview_backfill(self, folder_id: int | None = None) -> list[dict]:
+        with self._connect() as conn:
+            if folder_id is not None:
+                rows = conn.execute(
+                    "SELECT id, path, filename, storage_type FROM photos WHERE folder_id = %s ORDER BY id ASC",
+                    (folder_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, path, filename, storage_type FROM photos ORDER BY id ASC"
+                ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "path": str(r["path"]),
+                    "filename": str(r["filename"]),
+                    "storage_type": str(r["storage_type"] or "internal"),
+                }
+                for r in rows
+            ]
+
     def get_summary_counts(self) -> dict:
         with self._connect() as conn:
             row = conn.execute(
@@ -728,14 +759,6 @@ class Database:
                 "photo_count": int(row["photo_count"] or 0),
                 "face_count": int(row["face_count"] or 0),
             }
-
-    def get_stats(self) -> dict:
-        summary = self.get_summary_counts()
-        synced_folders = self.get_synced_folders()
-        return {
-            **summary,
-            "synced_folders": synced_folders,
-        }
 
     def load_all_face_records(self) -> tuple[list[dict], np.ndarray]:
         with self._cache_lock:
@@ -780,7 +803,8 @@ class Database:
                     p.color_space,
                     p.dpi_x,
                     p.dpi_y,
-                    p.orientation
+                    p.orientation,
+                    p.is_favorite
                 FROM faces f
                 JOIN photos p ON p.id = f.photo_id
                 ORDER BY COALESCE(p.taken_at, to_timestamp(p.mtime)) DESC, f.id ASC
@@ -833,6 +857,7 @@ class Database:
                     "dpi_x": row["dpi_x"],
                     "dpi_y": row["dpi_y"],
                     "orientation": row["orientation"],
+                    "is_favorite": bool(row["is_favorite"]),
                     "bbox": json.loads(row["bbox_json"]),
                     "det_score": float(row["det_score"]),
                 }
@@ -1349,7 +1374,8 @@ class Database:
                         p.color_space,
                         p.dpi_x,
                         p.dpi_y,
-                        p.orientation
+                        p.orientation,
+                        p.is_favorite
                     FROM person_photo_matches m
                     JOIN photos p ON p.id = m.photo_id
                     WHERE m.person_id = ANY(%s)
@@ -1408,7 +1434,8 @@ class Database:
                         p.color_space,
                         p.dpi_x,
                         p.dpi_y,
-                        p.orientation
+                        p.orientation,
+                        p.is_favorite
                     FROM person_photo_matches m
                     JOIN photos p ON p.id = m.photo_id
                     WHERE m.person_id = %s AND m.similarity >= %s
@@ -1457,6 +1484,7 @@ class Database:
                     "dpi_x": r["dpi_x"],
                     "dpi_y": r["dpi_y"],
                     "orientation": r["orientation"],
+                    "is_favorite": bool(r["is_favorite"]),
                     "bbox": bbox,
                     "bboxes": [bbox],
                     "matched_faces": [{"bbox": bbox, "similarity": sim}],
@@ -1521,7 +1549,8 @@ class Database:
                     p.color_space,
                     p.dpi_x,
                     p.dpi_y,
-                    p.orientation
+                    p.orientation,
+                    p.is_favorite
                 FROM person_photo_matches m
                 JOIN photos p ON p.id = m.photo_id
                 WHERE m.person_id = %s AND m.similarity >= %s
@@ -1564,6 +1593,7 @@ class Database:
                 "dpi_x": r["dpi_x"],
                 "dpi_y": r["dpi_y"],
                 "orientation": r["orientation"],
+                "is_favorite": bool(r["is_favorite"]),
             }
             for r in rows
         ]
@@ -1601,6 +1631,7 @@ class Database:
         order: str = "desc",
         folder_id: int | None = None,
         favorites_only: bool = False,
+        storage_type: str | None = None,
     ) -> dict:
         """Return paginated synced photos sorted by taken_at (default DESC)."""
         order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
@@ -1611,21 +1642,19 @@ class Database:
             filter_params.append(folder_id)
         if favorites_only:
             conditions.append("is_favorite = TRUE")
+        if storage_type in ("internal", "external"):
+            conditions.append("storage_type = %s")
+            filter_params.append(storage_type)
 
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         count_params = tuple(filter_params)
         query_params = tuple([*filter_params, limit, offset])
 
         with self._connect() as conn:
-            total_row = conn.execute(
-                f"SELECT COUNT(*)::INTEGER AS total FROM photos {where_clause}",
-                count_params,
-            ).fetchone()
-            total = int(total_row["total"]) if total_row else 0
-
             rows = conn.execute(
                 f"""
                 SELECT
+                    COUNT(*) OVER()::INTEGER AS total_count,
                     id AS photo_id,
                     path,
                     filename,
@@ -1657,7 +1686,8 @@ class Database:
                     dpi_x,
                     dpi_y,
                     orientation,
-                    is_favorite
+                    is_favorite,
+                    storage_type
                 FROM photos
                 {where_clause}
                 ORDER BY taken_at {order_dir} NULLS LAST, id {order_dir}
@@ -1665,6 +1695,17 @@ class Database:
                 """,
                 query_params,
             ).fetchall()
+
+            if rows:
+                total = int(rows[0]["total_count"] or 0)
+            elif offset > 0:
+                total_row = conn.execute(
+                    f"SELECT COUNT(*)::INTEGER AS total FROM photos {where_clause}",
+                    count_params,
+                ).fetchone()
+                total = int(total_row["total"]) if total_row else 0
+            else:
+                total = 0
 
         photos = [
             {
@@ -1700,6 +1741,7 @@ class Database:
                 "dpi_y": r["dpi_y"],
                 "orientation": r["orientation"],
                 "is_favorite": bool(r["is_favorite"]),
+                "storage_type": r["storage_type"] or self._detect_storage_type(str(r["path"])),
                 "bbox": [0, 0, 0, 0],
                 "similarity": 0.0,
             }

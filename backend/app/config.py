@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     default_threshold: float = 0.55
     precompute_min_threshold: float = 0.25
     thumbnail_max_size: int = 480
+    preview_max_size: int = 2048
+    preview_webp_quality: int = 85
     sync_concurrency: int = 5
     supported_extensions: tuple[str, ...] = (
         ".jpg",
@@ -49,8 +51,8 @@ class Settings(BaseSettings):
         return self.data_dir / "thumbs"
 
     @property
-    def people_dir(self) -> Path:
-        return self.data_dir / "people"
+    def preview_dir(self) -> Path:
+        return self.data_dir / "previews"
 
 
 settings = Settings()

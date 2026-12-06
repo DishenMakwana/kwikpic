@@ -16,6 +16,12 @@ export interface DateGroup {
   items: { match: SearchMatch; globalIndex: number }[];
 }
 
+export interface MonthGroup {
+  key: string;
+  label: string;
+  dates: DateGroup[];
+}
+
 export interface JustifiedRow {
   height: number;
   items: {
@@ -104,10 +110,32 @@ export interface ResultsGridProps {
   sortOrder: SortOrder;
   onSortChange: (sortBy: SortField, sortOrder: SortOrder) => void;
   onSelectMatch: (match: SearchMatch, sortedList: SearchMatch[]) => void;
+  showFavoriteToggle?: boolean;
+  onToggleFavorite?: (photoId: number, nextFavorite: boolean) => void;
+  selectable?: boolean;
+  selectedIds?: Set<number>;
+  onToggleSelect?: (photoId: number) => void;
+  onToggleSelectGroup?: (photoIds: number[]) => void;
 }
 
 export interface SidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   stats: LibraryStats | null;
+}
+
+export interface SyncedPhotosViewProps {
+  mode: "gallery" | "favorites";
+}
+
+export interface SelectionDockProps {
+  selectedCount: number;
+  allSelected?: boolean;
+  isFavoritesMode?: boolean;
+  downloadingZip: boolean;
+  onToggleSelectAll?: () => void;
+  onBulkFavorite: (nextFav: boolean) => void;
+  onBulkDownloadZip: () => void;
+  onRequestDelete: () => void;
+  onClearSelection: () => void;
 }

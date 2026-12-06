@@ -1,6 +1,6 @@
 import type { FaceColorStyle } from "@/types/face-search";
 
-export const PASTEL_FACE_COLORS: readonly string[] = [
+const PASTEL_FACE_COLORS: readonly string[] = [
   "#93C5FD", // 1. Pastel Blue
   "#FDA4AF", // 2. Pastel Rose
   "#FDE68A", // 3. Pastel Butter

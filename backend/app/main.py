@@ -1,8 +1,10 @@
 import asyncio
 import hashlib
 import io
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -66,6 +68,11 @@ class BulkPhotoIdsRequest(BaseModel):
     photo_ids: list[int]
 
 
+class PreviewBackfillRequest(BaseModel):
+    folder_id: int | None = None
+    concurrency: int = Field(default=4, ge=1, le=16)
+
+
 def create_app(
     database_url: str | None = None,
     db_schema: str | None = None,
@@ -79,6 +86,8 @@ def create_app(
     )
     resolved_thumb_dir = thumb_dir or settings.thumb_dir
     resolved_thumb_dir.mkdir(parents=True, exist_ok=True)
+    resolved_preview_dir = resolved_thumb_dir.parent / "previews"
+    resolved_preview_dir.mkdir(parents=True, exist_ok=True)
     resolved_people_dir = resolved_thumb_dir.parent / "people"
     resolved_people_dir.mkdir(parents=True, exist_ok=True)
     face_engine = engine or FaceEngine(
@@ -87,11 +96,24 @@ def create_app(
         det_thresh=settings.det_thresh,
         tiled_detection=settings.tiled_detection,
     )
-    indexer = FolderIndexer(db=db, engine=face_engine, thumb_dir=resolved_thumb_dir)
+    indexer = FolderIndexer(
+        db=db,
+        engine=face_engine,
+        thumb_dir=resolved_thumb_dir,
+        preview_dir=resolved_preview_dir,
+    )
 
     ref_cache: OrderedDict[str, tuple[int, int, list]] = OrderedDict()
     ref_cache_lock = threading.Lock()
     ref_cache_max = 16
+    stats_cache_lock = threading.Lock()
+    stats_cache: tuple[float, str | None, dict] | None = None
+    stats_cache_ttl = 3.0
+
+    def _invalidate_stats_cache() -> None:
+        nonlocal stats_cache
+        with stats_cache_lock:
+            stats_cache = None
 
     def _filter_reference_faces(faces: list, min_score: float = 0.55) -> list:
         if not faces:
@@ -140,19 +162,64 @@ def create_app(
         }
 
     @app.get("/api/stats")
-    async def stats() -> dict:
-        summary, synced_folders = await asyncio.gather(
+    async def stats(fresh: bool = False) -> dict:
+        nonlocal stats_cache
+        scan_snapshot = indexer.progress.to_dict()
+        scan_status = scan_snapshot.get("status")
+        if not fresh and scan_status != "running":
+            with stats_cache_lock:
+                if (
+                    stats_cache is not None
+                    and stats_cache[1] == scan_status
+                    and (time.monotonic() - stats_cache[0]) < stats_cache_ttl
+                ):
+                    return {**stats_cache[2], "scan": scan_snapshot}
+
+        def _scan_existing_previews() -> set[str]:
+            try:
+                return {
+                    e.name[:-5]
+                    for e in os.scandir(resolved_preview_dir)
+                    if e.is_file(follow_symlinks=False) and e.name.endswith(".webp")
+                }
+            except OSError:
+                return set()
+
+        summary, synced_folders, all_photo_ids, existing_previews = await asyncio.gather(
             asyncio.to_thread(db.get_summary_counts),
             asyncio.to_thread(db.get_synced_folders),
+            asyncio.to_thread(db.get_all_photo_ids),
+            asyncio.to_thread(_scan_existing_previews),
         )
-        return {
+        missing_previews = sum(1 for pid in all_photo_ids if str(pid) not in existing_previews)
+        payload = {
             **summary,
+            "missing_previews": missing_previews,
             "synced_folders": synced_folders,
-            "scan": indexer.progress.to_dict(),
         }
+        if scan_status != "running":
+            with stats_cache_lock:
+                stats_cache = (time.monotonic(), scan_status, payload)
+        return {
+            **payload,
+            "scan": scan_snapshot,
+        }
+
+    @app.post("/api/previews/generate")
+    async def generate_missing_previews(
+        payload: PreviewBackfillRequest | None = None,
+    ) -> dict:
+        _invalidate_stats_cache()
+        req = payload or PreviewBackfillRequest()
+        progress = await indexer.start_preview_backfill(
+            folder_id=req.folder_id,
+            concurrency=req.concurrency,
+        )
+        return progress.to_dict()
 
     @app.post("/api/index")
     async def start_index(payload: IndexRequest) -> dict:
+        _invalidate_stats_cache()
         try:
             progress = await indexer.start_scan(
                 payload.folder_path,
@@ -167,6 +234,96 @@ def create_app(
     def cancel_index() -> dict:
         return indexer.cancel_scan().to_dict()
 
+    @app.get("/api/folders/preview-tree")
+    async def preview_folder_tree(folder_path: str = Query(..., min_length=1)) -> dict:
+        raw_path = folder_path.strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="folder_path is required.")
+        target = Path(raw_path).expanduser().resolve()
+        if not target.exists() or not target.is_dir():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Folder does not exist or is not a directory: {raw_path}",
+            )
+
+        exts = set(settings.supported_extensions)
+        synced_paths = await asyncio.to_thread(db.get_synced_paths_under, str(target))
+
+        def _build_tree() -> dict:
+            max_nodes = 500
+            max_depth = 10
+            node_count = 0
+            truncated = False
+
+            def _scan_dir(current: Path, depth: int) -> dict:
+                nonlocal node_count, truncated
+                node_count += 1
+                direct_images = 0
+                synced_direct = 0
+                sub_dirs: list[Path] = []
+
+                try:
+                    with os.scandir(current) as it:
+                        entries = sorted(
+                            (e for e in it if not e.name.startswith(".")),
+                            key=lambda e: e.name.lower(),
+                        )
+                except OSError:
+                    entries = []
+
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            sub_dirs.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            if Path(entry.name).suffix.lower() in exts:
+                                direct_images += 1
+                                if entry.path in synced_paths:
+                                    synced_direct += 1
+                    except OSError:
+                        continue
+
+                children: list[dict] = []
+                if depth < max_depth:
+                    for sub in sub_dirs:
+                        if node_count >= max_nodes:
+                            truncated = True
+                            break
+                        children.append(_scan_dir(sub, depth + 1))
+                elif sub_dirs:
+                    truncated = True
+
+                total_images = direct_images + sum(c["total_images"] for c in children)
+                synced_total = synced_direct + sum(c["synced_total"] for c in children)
+                rel = "" if current == target else str(current.relative_to(target))
+
+                return {
+                    "name": current.name or str(current),
+                    "path": str(current),
+                    "relative_path": rel,
+                    "direct_images": direct_images,
+                    "total_images": total_images,
+                    "synced_direct": synced_direct,
+                    "synced_total": synced_total,
+                    "children": children,
+                }
+
+            tree = _scan_dir(target, 0)
+            total_images = tree["total_images"]
+            synced_images = tree["synced_total"]
+            return {
+                "folder_path": str(target),
+                "storage_type": "external" if str(target).startswith("/Volumes/") else "internal",
+                "total_images": total_images,
+                "synced_images": synced_images,
+                "pending_images": max(0, total_images - synced_images),
+                "total_subfolders": max(0, node_count - 1),
+                "truncated": truncated,
+                "tree": tree,
+            }
+
+        return await asyncio.to_thread(_build_tree)
+
     @app.patch("/api/folders/{folder_id}")
     def rename_folder(folder_id: int, payload: FolderRenameRequest) -> dict:
         try:
@@ -175,6 +332,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not updated:
             raise HTTPException(status_code=404, detail="Synced folder not found.")
+        _invalidate_stats_cache()
         return updated
 
     def _cleanup_thumbnails(photo_ids: list[int]) -> None:
@@ -190,6 +348,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Synced folder not found.")
         if deleted_photo_ids:
             background_tasks.add_task(_cleanup_thumbnails, deleted_photo_ids)
+        _invalidate_stats_cache()
         return {"status": "ok", "deleted_photos": len(deleted_photo_ids)}
 
     @app.get("/api/index/events")
@@ -388,6 +547,7 @@ def create_app(
                     "dpi_x": sample_rec["dpi_x"],
                     "dpi_y": sample_rec["dpi_y"],
                     "orientation": sample_rec["orientation"],
+                    "is_favorite": bool(sample_rec.get("is_favorite", False)),
                     "bbox": assigned[0][2],
                     "bboxes": [item["bbox"] for item in all_matched_faces],
                     "matched_faces": all_matched_faces,
@@ -440,6 +600,7 @@ def create_app(
         order: Literal["asc", "desc"] = Query(default="desc"),
         folder_id: int | None = Query(default=None),
         favorites_only: bool = Query(default=False),
+        storage_type: Literal["internal", "external"] | None = Query(default=None),
     ) -> dict:
         return db.list_photos(
             limit=limit,
@@ -447,6 +608,7 @@ def create_app(
             order=order,
             folder_id=folder_id,
             favorites_only=favorites_only,
+            storage_type=storage_type,
         )
 
     @app.patch("/api/photos/{photo_id}/favorite")
@@ -468,9 +630,6 @@ def create_app(
     async def download_photos_zip(
         req: BulkPhotoIdsRequest, background_tasks: BackgroundTasks
     ) -> FileResponse:
-        import os
-        import tempfile
-
         ids = list(dict.fromkeys(int(pid) for pid in req.photo_ids))
         if not ids:
             raise HTTPException(status_code=400, detail="No photo IDs provided.")
@@ -478,32 +637,47 @@ def create_app(
         if not photos:
             raise HTTPException(status_code=404, detail="No matching photos found.")
 
-        def _build_zip_file() -> str:
+        def _build_zip_file() -> tuple[str, int]:
             fd, tmp_zip = tempfile.mkstemp(prefix="kwikpic-", suffix=".zip")
             os.close(fd)
             used_names: dict[str, int] = {}
+            offline_previews = 0
+
+            def _unique_arc_name(raw_name: str) -> str:
+                if raw_name in used_names:
+                    used_names[raw_name] += 1
+                    stem = Path(raw_name).stem
+                    suffix = Path(raw_name).suffix
+                    return f"{stem}_{used_names[raw_name]}{suffix}"
+                used_names[raw_name] = 1
+                return raw_name
+
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
                 for p in photos:
+                    pid = int(p["id"])
                     src = Path(p["path"])
-                    if not src.exists() or not src.is_file():
+                    raw_name = str(p["filename"] or src.name)
+                    if src.exists() and src.is_file():
+                        zf.write(src, arcname=_unique_arc_name(raw_name))
                         continue
-                    arc_name = str(p["filename"] or src.name)
-                    if arc_name in used_names:
-                        used_names[arc_name] += 1
-                        stem = Path(arc_name).stem
-                        suffix = Path(arc_name).suffix
-                        arc_name = f"{stem}_{used_names[arc_name]}{suffix}"
-                    else:
-                        used_names[arc_name] = 1
-                    zf.write(src, arcname=arc_name)
-            return tmp_zip
 
-        tmp_zip_path = await asyncio.to_thread(_build_zip_file)
+                    preview_file = resolved_preview_dir / f"{pid}.webp"
+                    if preview_file.exists() and preview_file.is_file():
+                        pil_preview = load_pil_image(preview_file)
+                        jpg_bytes = encode_jpeg_bytes(pil_preview, quality=92)
+                        jpg_name = f"{Path(raw_name).stem}.jpg"
+                        zf.writestr(_unique_arc_name(jpg_name), jpg_bytes)
+                        offline_previews += 1
+
+            return tmp_zip, offline_previews
+
+        tmp_zip_path, offline_preview_count = await asyncio.to_thread(_build_zip_file)
         background_tasks.add_task(lambda path: Path(path).unlink(missing_ok=True), tmp_zip_path)
         return FileResponse(
             tmp_zip_path,
             media_type="application/zip",
             filename="kwikpic-photos.zip",
+            headers={"X-KwikPic-Offline-Previews": str(offline_preview_count)},
         )
 
     @app.post("/api/photos/bulk-delete")
@@ -515,8 +689,17 @@ def create_app(
         if not photos:
             raise HTTPException(status_code=404, detail="No matching photos found.")
 
+        deletable: list[dict] = []
+        skipped_offline = 0
+        for p in photos:
+            src = Path(p["path"])
+            if p.get("storage_type") == "external" and not src.exists():
+                skipped_offline += 1
+                continue
+            deletable.append(p)
+
         def _unlink_files() -> None:
-            for p in photos:
+            for p in deletable:
                 pid = int(p["id"])
                 src = Path(p["path"])
                 try:
@@ -528,12 +711,22 @@ def create_app(
                     thumb.unlink(missing_ok=True)
                 except OSError:
                     pass
+                preview = resolved_preview_dir / f"{pid}.webp"
+                try:
+                    preview.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         await asyncio.to_thread(_unlink_files)
         deleted_ids = await asyncio.to_thread(
-            db.delete_photos_by_ids, [int(p["id"]) for p in photos]
+            db.delete_photos_by_ids, [int(p["id"]) for p in deletable]
         )
-        return {"deleted_ids": deleted_ids, "deleted_count": len(deleted_ids)}
+        _invalidate_stats_cache()
+        return {
+            "deleted_ids": deleted_ids,
+            "deleted_count": len(deleted_ids),
+            "skipped_offline_count": skipped_offline,
+        }
 
     @app.get("/api/thumbnails/{photo_id}")
     def get_thumbnail(photo_id: int):
@@ -549,30 +742,84 @@ def create_app(
             pil_img = load_pil_image(src)
             save_thumbnail(pil_img, thumb_file, max_size=settings.thumbnail_max_size)
 
-        return FileResponse(thumb_file, media_type="image/jpeg")
+        return FileResponse(
+            thumb_file,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/api/images/{photo_id}")
-    def get_image(photo_id: int):
+    def get_image(
+        photo_id: int,
+        download: bool = Query(default=False),
+        prefer_preview: bool = Query(default=False),
+    ):
         photo = db.get_photo(photo_id)
         if not photo:
             raise HTTPException(status_code=404, detail="Photo not found.")
 
+        preview_file = resolved_preview_dir / f"{photo_id}.webp"
+        if prefer_preview and not download and preview_file.exists():
+            return FileResponse(
+                preview_file,
+                media_type="image/webp",
+                headers={
+                    "X-KwikPic-Source": "preview",
+                    "Cache-Control": "public, max-age=86400",
+                },
+            )
+
         src = Path(photo["path"])
-        if not src.exists():
-            raise HTTPException(status_code=404, detail="Original photo missing on disk.")
+        if src.exists():
+            ext = src.suffix.lower()
+            if ext in (".heic", ".heif", ".dng"):
+                pil_img = load_pil_image(src)
+                return Response(
+                    content=encode_jpeg_bytes(pil_img),
+                    media_type="image/jpeg",
+                    headers={
+                        "X-KwikPic-Source": "original",
+                        "Cache-Control": "public, max-age=3600",
+                    },
+                )
 
-        ext = src.suffix.lower()
-        if ext in (".heic", ".heif", ".dng"):
-            pil_img = load_pil_image(src)
-            return Response(content=encode_jpeg_bytes(pil_img), media_type="image/jpeg")
+            media_types = {
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".png": "image/png",
+                ".webp": "image/webp",
+            }
+            return FileResponse(
+                src,
+                media_type=media_types.get(ext, "application/octet-stream"),
+                headers={
+                    "X-KwikPic-Source": "original",
+                    "Cache-Control": "public, max-age=3600",
+                },
+            )
 
-        media_types = {
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".png": "image/png",
-            ".webp": "image/webp",
-        }
-        return FileResponse(src, media_type=media_types.get(ext, "application/octet-stream"))
+        preview_file = resolved_preview_dir / f"{photo_id}.webp"
+        if preview_file.exists():
+            if download:
+                pil_preview = load_pil_image(preview_file)
+                return Response(
+                    content=encode_jpeg_bytes(pil_preview, quality=92),
+                    media_type="image/jpeg",
+                    headers={
+                        "X-KwikPic-Source": "preview",
+                        "Cache-Control": "public, max-age=3600",
+                    },
+                )
+            return FileResponse(
+                preview_file,
+                media_type="image/webp",
+                headers={
+                    "X-KwikPic-Source": "preview",
+                    "Cache-Control": "public, max-age=3600",
+                },
+            )
+
+        raise HTTPException(status_code=404, detail="Original photo missing on disk.")
 
     @app.post("/api/preview")
     async def convert_preview_image(file: UploadFile = File(...)) -> Response:
@@ -612,6 +859,26 @@ def create_app(
             raise HTTPException(status_code=500, detail=f"Failed to open Finder: {exc}") from exc
 
         return {"status": "ok", "path": str(src)}
+
+    @app.post("/api/folders/{folder_id}/reveal")
+    def reveal_folder_in_finder(folder_id: int) -> dict:
+        folder = db.get_synced_folder(folder_id)
+        if not folder:
+            raise HTTPException(status_code=404, detail="Synced folder not found.")
+
+        target = Path(folder["folder_path"])
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Folder missing or drive offline.")
+
+        if sys.platform != "darwin":
+            raise HTTPException(status_code=501, detail="Reveal in Finder is only supported on macOS.")
+
+        try:
+            subprocess.run(["open", str(target)], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to open Finder: {exc}") from exc
+
+        return {"status": "ok", "path": str(target)}
 
     @app.get("/api/people")
     def list_people(threshold: float | None = None) -> dict:
@@ -703,23 +970,36 @@ def create_app(
         return updated or person
 
     @app.get("/api/people/{person_id}")
-    def get_person_timeline(
+    async def get_person_timeline(
         person_id: int,
         threshold: float | None = None,
         order: str = "desc",
     ) -> dict:
-        person = db.get_person(person_id, min_similarity=threshold)
-        if not person:
-            raise HTTPException(status_code=404, detail="Person not found.")
-        effective_threshold = (
-            float(threshold)
-            if threshold is not None
-            else float(person.get("default_threshold", 0.55))
-        )
         normalized_order = "asc" if order.lower() == "asc" else "desc"
-        matches = db.get_person_timeline(
-            person_id, min_similarity=effective_threshold, order=normalized_order
-        )
+        if threshold is not None:
+            effective_threshold = float(threshold)
+            person, matches = await asyncio.gather(
+                asyncio.to_thread(db.get_person, person_id, effective_threshold),
+                asyncio.to_thread(
+                    db.get_person_timeline,
+                    person_id,
+                    effective_threshold,
+                    normalized_order,
+                ),
+            )
+            if not person:
+                raise HTTPException(status_code=404, detail="Person not found.")
+        else:
+            person = await asyncio.to_thread(db.get_person, person_id, None)
+            if not person:
+                raise HTTPException(status_code=404, detail="Person not found.")
+            effective_threshold = float(person.get("default_threshold", 0.55))
+            matches = await asyncio.to_thread(
+                db.get_person_timeline,
+                person_id,
+                effective_threshold,
+                normalized_order,
+            )
         return {
             "person": person,
             "threshold": effective_threshold,
@@ -908,7 +1188,11 @@ def create_app(
         avatar_file = resolved_people_dir / f"{person_id}.jpg"
         if not avatar_file.exists():
             raise HTTPException(status_code=404, detail="Avatar not found.")
-        return FileResponse(avatar_file, media_type="image/jpeg")
+        return FileResponse(
+            avatar_file,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     return app
 

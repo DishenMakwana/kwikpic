@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  Check,
   Columns3,
   Download,
   Eye,
@@ -13,6 +14,7 @@ import {
   ImageIcon,
   LayoutGrid,
   Rows3,
+  Star,
 } from "lucide-react";
 import { PhotoTimelineView } from "@/components/PhotoTimelineView";
 import { fullImageUrl, revealInFinder, thumbnailUrl } from "@/lib/api";
@@ -49,10 +51,17 @@ export function ResultsGrid({
   sortOrder,
   onSortChange,
   onSelectMatch,
+  showFavoriteToggle = false,
+  onToggleFavorite,
+  selectable = false,
+  selectedIds,
+  onToggleSelect,
+  onToggleSelectGroup,
 }: ResultsGridProps): JSX.Element {
   const [showBoxes, setShowBoxes] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [columnCount, setColumnCount] = useState(4);
+  const selectionActive = Boolean(selectable && selectedIds && selectedIds.size > 0);
 
   useEffect(() => {
     function updateColumns() {
@@ -317,6 +326,12 @@ export function ResultsGrid({
           groupByDate={sortBy === "date"}
           showBoxes={showBoxes}
           isMultiFace={isMultiFace}
+          showFavoriteToggle={showFavoriteToggle}
+          onToggleFavorite={onToggleFavorite}
+          selectable={selectable}
+          selectedIds={selectedIds}
+          onToggleSelect={onToggleSelect}
+          onToggleSelectGroup={onToggleSelectGroup}
           onSelectMatch={(match) => onSelectMatch(match, sortedMatches)}
         />
       ) : viewMode === "masonry" ? (
@@ -324,6 +339,10 @@ export function ResultsGrid({
           {masonryColumns.map((colItems, colIdx) => (
             <div key={colIdx} className="flex flex-col gap-4">
               {colItems.map((match, idx) => {
+                const isSelected = Boolean(
+                  selectable && selectedIds?.has(match.photo_id)
+                );
+                const isFav = Boolean(match.is_favorite);
                 const faceBoxes =
                   match.matched_faces && match.matched_faces.length > 0
                     ? match.matched_faces
@@ -344,8 +363,18 @@ export function ResultsGrid({
                       duration: 0.22,
                       delay: Math.min((colIdx + idx) * 0.015, 0.2),
                     }}
-                    onClick={() => onSelectMatch(match, sortedMatches)}
-                    className="group relative cursor-pointer overflow-hidden rounded-2xl border border-white/[0.06] bg-zinc-950 transition hover:border-emerald-500/60"
+                    onClick={() => {
+                      if (selectionActive && selectable && onToggleSelect) {
+                        onToggleSelect(match.photo_id);
+                      } else {
+                        onSelectMatch(match, sortedMatches);
+                      }
+                    }}
+                    className={`group relative cursor-pointer overflow-hidden rounded-2xl border bg-zinc-950 transition ${
+                      isSelected
+                        ? "border-[#A8C7FA]/80 ring-1 ring-[#A8C7FA]/60"
+                        : "border-white/[0.06] hover:border-emerald-500/60"
+                    }`}
                   >
                     <div className="relative w-full">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -355,6 +384,65 @@ export function ResultsGrid({
                         loading="lazy"
                         className="block h-auto w-full transition duration-300 group-hover:scale-[1.02]"
                       />
+
+                      {selectable && onToggleSelect && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleSelect(match.photo_id);
+                          }}
+                          aria-label={
+                            isSelected ? "Deselect photo" : "Select photo"
+                          }
+                          className="absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center"
+                        >
+                          <span
+                            className={`flex h-4 w-4 items-center justify-center rounded-full transition ${
+                              isSelected
+                                ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
+                                : selectionActive
+                                  ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
+                                  : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
+                            }`}
+                          >
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          </span>
+                        </button>
+                      )}
+
+                      {showFavoriteToggle && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFavorite?.(match.photo_id, !isFav);
+                          }}
+                          title={
+                            isFav
+                              ? "Remove from Favorites"
+                              : "Mark as Favorite"
+                          }
+                          aria-label={
+                            isFav
+                              ? "Remove from Favorites"
+                              : "Mark as Favorite"
+                          }
+                          className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
+                            isFav
+                              ? "opacity-100 hover:scale-110"
+                              : "opacity-0 hover:scale-110 group-hover:opacity-100"
+                          }`}
+                        >
+                          <Star
+                            className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
+                              isFav
+                                ? "fill-white text-white"
+                                : "text-white/90"
+                            }`}
+                          />
+                        </button>
+                      )}
 
                       {showBoxes &&
                         faceBoxes.map((mf, bIdx) => {
@@ -379,7 +467,11 @@ export function ResultsGrid({
                           );
                         })}
 
-                      <span className="absolute right-2.5 top-2.5 rounded-full bg-zinc-950/80 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 ring-1 ring-white/10 backdrop-blur-md">
+                      <span
+                        className={`absolute top-2.5 rounded-full bg-zinc-950/80 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 ring-1 ring-white/10 backdrop-blur-md ${
+                          showFavoriteToggle ? "right-9" : "right-2.5"
+                        }`}
+                      >
                         {(match.similarity * 100).toFixed(0)}%
                       </span>
 
@@ -425,6 +517,10 @@ export function ResultsGrid({
       ) : (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
           {sortedMatches.map((match) => {
+            const isSelected = Boolean(
+              selectable && selectedIds?.has(match.photo_id)
+            );
+            const isFav = Boolean(match.is_favorite);
             const faceBoxes =
               match.matched_faces && match.matched_faces.length > 0
                 ? match.matched_faces
@@ -439,8 +535,18 @@ export function ResultsGrid({
             return (
               <div
                 key={match.photo_id}
-                onClick={() => onSelectMatch(match, sortedMatches)}
-                className="group cursor-pointer overflow-hidden rounded-2xl border border-white/[0.06] bg-zinc-950 text-left transition hover:border-emerald-500/60"
+                onClick={() => {
+                  if (selectionActive && selectable && onToggleSelect) {
+                    onToggleSelect(match.photo_id);
+                  } else {
+                    onSelectMatch(match, sortedMatches);
+                  }
+                }}
+                className={`group cursor-pointer overflow-hidden rounded-2xl border bg-zinc-950 text-left transition ${
+                  isSelected
+                    ? "border-[#A8C7FA]/80 ring-1 ring-[#A8C7FA]/60"
+                    : "border-white/[0.06] hover:border-emerald-500/60"
+                }`}
               >
                 <div className="relative aspect-square w-full overflow-hidden bg-zinc-900">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -450,6 +556,60 @@ export function ResultsGrid({
                     loading="lazy"
                     className="h-full w-full object-contain transition duration-300 group-hover:scale-[1.03]"
                   />
+
+                  {selectable && onToggleSelect && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSelect(match.photo_id);
+                      }}
+                      aria-label={
+                        isSelected ? "Deselect photo" : "Select photo"
+                      }
+                      className="absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center"
+                    >
+                      <span
+                        className={`flex h-4 w-4 items-center justify-center rounded-full transition ${
+                          isSelected
+                            ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
+                            : selectionActive
+                              ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
+                              : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
+                        }`}
+                      >
+                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                      </span>
+                    </button>
+                  )}
+
+                  {showFavoriteToggle && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleFavorite?.(match.photo_id, !isFav);
+                      }}
+                      title={
+                        isFav ? "Remove from Favorites" : "Mark as Favorite"
+                      }
+                      aria-label={
+                        isFav ? "Remove from Favorites" : "Mark as Favorite"
+                      }
+                      className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
+                        isFav
+                          ? "opacity-100 hover:scale-110"
+                          : "opacity-0 hover:scale-110 group-hover:opacity-100"
+                      }`}
+                    >
+                      <Star
+                        className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
+                          isFav ? "fill-white text-white" : "text-white/90"
+                        }`}
+                      />
+                    </button>
+                  )}
+
                   {showBoxes &&
                     faceBoxes.map((mf, bIdx) => {
                       const [x1, y1, x2, y2] = mf.bbox;
@@ -472,7 +632,11 @@ export function ResultsGrid({
                         />
                       );
                     })}
-                  <span className="absolute right-2 top-2 rounded-full bg-zinc-950/80 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 ring-1 ring-white/10 backdrop-blur-md">
+                  <span
+                    className={`absolute top-2 rounded-full bg-zinc-950/80 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 ring-1 ring-white/10 backdrop-blur-md ${
+                      showFavoriteToggle ? "right-9" : "right-2"
+                    }`}
+                  >
                     {(match.similarity * 100).toFixed(0)}%
                   </span>
                 </div>

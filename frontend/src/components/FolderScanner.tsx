@@ -5,11 +5,18 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Cpu,
   Folder,
+  FolderOpen,
   FolderSearch,
+  FolderTree,
+  HardDrive,
+  Images,
+  Laptop,
   Loader2,
   Minus,
   Pencil,
@@ -19,6 +26,7 @@ import {
   Square,
   Trash2,
   Users,
+  WifiOff,
   X,
   XCircle,
   Database,
@@ -27,12 +35,20 @@ import { DeleteFolderModal } from "@/components/DeleteFolderModal";
 import {
   cancelFolderScan,
   deleteSyncedFolder,
+  fetchFolderTreePreview,
   fetchStats,
+  generateMissingPreviews,
   renameSyncedFolder,
+  revealFolderInFinder,
   startFolderScan,
 } from "@/lib/api";
 import type { FolderScannerProps } from "@/types/components";
-import type { ScanProgress, SyncedFolder } from "@/types/face-search";
+import type {
+  FolderTreeNode,
+  FolderTreePreview,
+  ScanProgress,
+  SyncedFolder,
+} from "@/types/face-search";
 
 function formatLastSynced(iso: string | null | undefined): string {
   if (!iso) return "Never";
@@ -72,12 +88,164 @@ export function FolderScanner({
     null
   );
   const [isDeleting, setIsDeleting] = useState(false);
+  const [treePreview, setTreePreview] = useState<FolderTreePreview | null>(
+    null
+  );
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (stats?.scan) {
       setProgress(stats.scan);
     }
   }, [stats]);
+
+  useEffect(() => {
+    const trimmed = folderPath.trim();
+    if (!trimmed) {
+      setTreePreview(null);
+      setTreeError(null);
+      setTreeLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setTreeLoading(true);
+      setTreeError(null);
+      try {
+        const preview = await fetchFolderTreePreview(trimmed);
+        if (cancelled) return;
+        setTreePreview(preview);
+        const defaultExpanded = new Set<string>([preview.tree.path]);
+        for (const child of preview.tree.children) {
+          defaultExpanded.add(child.path);
+        }
+        setExpandedNodes(defaultExpanded);
+      } catch (err) {
+        if (cancelled) return;
+        setTreePreview(null);
+        setTreeError(
+          err instanceof Error
+            ? err.message
+            : "Unable to read folder structure"
+        );
+      } finally {
+        if (!cancelled) setTreeLoading(false);
+      }
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [folderPath, stats?.photo_count]);
+
+  function toggleTreeNode(path: string) {
+    setExpandedNodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
+  }
+
+  function renderTreeNode(node: FolderTreeNode, depth = 0): JSX.Element {
+    const hasChildren = node.children.length > 0;
+    const isExpanded = expandedNodes.has(node.path);
+    const allSynced =
+      node.total_images > 0 && node.synced_total >= node.total_images;
+    const partiallySynced =
+      node.synced_total > 0 && node.synced_total < node.total_images;
+
+    return (
+      <div key={node.path}>
+        <div
+          style={{ paddingLeft: `${depth * 18 + 8}px` }}
+          onClick={() => hasChildren && toggleTreeNode(node.path)}
+          className={`flex items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-xs transition ${
+            hasChildren
+              ? "cursor-pointer hover:bg-white/[0.04]"
+              : "hover:bg-white/[0.02]"
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {hasChildren ? (
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center text-zinc-400">
+                <ChevronRight
+                  className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                    isExpanded ? "rotate-90" : ""
+                  }`}
+                />
+              </span>
+            ) : (
+              <span className="h-4 w-4 shrink-0" />
+            )}
+
+            {isExpanded && hasChildren ? (
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            ) : (
+              <Folder className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
+            )}
+
+            <span className="truncate font-medium text-zinc-200">
+              {node.name}
+            </span>
+
+            {hasChildren && node.direct_images > 0 && (
+              <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                ({node.direct_images} direct)
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-zinc-900/90 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+              <Images className="h-3 w-3 text-zinc-400" />
+              {node.total_images.toLocaleString()}
+            </span>
+
+            {node.total_images === 0 ? (
+              <span className="rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-0.5 text-[10px] text-zinc-500">
+                Empty
+              </span>
+            ) : allSynced ? (
+              <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-medium text-[10px] text-emerald-300">
+                Synced
+              </span>
+            ) : partiallySynced ? (
+              <span className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
+                {node.synced_total.toLocaleString()}/
+                {node.total_images.toLocaleString()} synced
+              </span>
+            ) : (
+              <span className="rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 font-medium text-[10px] text-sky-300">
+                New
+              </span>
+            )}
+          </div>
+        </div>
+
+        <AnimatePresence initial={false}>
+          {hasChildren && isExpanded && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="ml-4 overflow-hidden border-l border-white/[0.06]"
+            >
+              {node.children.map((child) => renderTreeNode(child, depth + 1))}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    );
+  }
 
   async function handleCopyFolderPath(id: number, path: string) {
     await navigator.clipboard.writeText(path);
@@ -125,6 +293,21 @@ export function FolderScanner({
       );
     } finally {
       setIsDeleting(false);
+    }
+  }
+
+  async function handleGenerateMissingPreviews() {
+    if (isRunning) return;
+    setError(null);
+    try {
+      const initial = await generateMissingPreviews({ concurrency });
+      setProgress(initial);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to start smart preview generation"
+      );
     }
   }
 
@@ -347,6 +530,100 @@ export function FolderScanner({
           </p>
         )}
 
+        <AnimatePresence initial={false}>
+          {folderPath.trim() && (treeLoading || treePreview || treeError) && (
+            <motion.div
+              key="folder-tree-preview"
+              initial={{ opacity: 0, height: 0, y: -6 }}
+              animate={{ opacity: 1, height: "auto", y: 0 }}
+              exit={{ opacity: 0, height: 0, y: -6 }}
+              transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+              className="overflow-hidden"
+            >
+              <div className="mt-3.5 rounded-xl border border-white/[0.07] bg-zinc-950/75 p-3.5">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
+                  <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                    <FolderTree className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>Folder Structure Preview</span>
+                    {treeLoading && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" />
+                    )}
+                  </div>
+
+                  {treePreview && (
+                    <motion.div
+                      initial={{ opacity: 0, scale: 0.98 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      transition={{ duration: 0.2 }}
+                      className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                    >
+                      <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-zinc-900 px-2 py-0.5 font-mono text-zinc-200">
+                        <Images className="h-3 w-3 text-emerald-400" />
+                        {treePreview.total_images.toLocaleString()} total
+                      </span>
+                      <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300">
+                        {treePreview.synced_images.toLocaleString()} synced
+                      </span>
+                      {treePreview.pending_images > 0 && (
+                        <span className="rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 font-mono text-sky-300">
+                          {treePreview.pending_images.toLocaleString()} new
+                        </span>
+                      )}
+                      <span className="rounded-md border border-white/[0.08] bg-zinc-900 px-2 py-0.5 font-mono text-zinc-400">
+                        {treePreview.total_subfolders}{" "}
+                        {treePreview.total_subfolders === 1
+                          ? "subfolder"
+                          : "subfolders"}
+                      </span>
+                      {treePreview.storage_type === "external" ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-300">
+                          <HardDrive className="h-3 w-3" />
+                          External
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-zinc-700/60 bg-zinc-800/70 px-2 py-0.5 font-medium text-zinc-300">
+                          <Laptop className="h-3 w-3" />
+                          Internal
+                        </span>
+                      )}
+                    </motion.div>
+                  )}
+                </div>
+
+                {treeError ? (
+                  <motion.p
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    className="text-xs text-rose-300"
+                  >
+                    {treeError}
+                  </motion.p>
+                ) : treePreview ? (
+                  <motion.div
+                    key={treePreview.folder_path}
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, ease: "easeOut" }}
+                    className="max-h-72 overflow-y-auto pr-1"
+                  >
+                    {renderTreeNode(treePreview.tree)}
+                    {treePreview.truncated && (
+                      <p className="mt-2 px-2 text-[11px] text-amber-300/90">
+                        Tree preview capped at 500 folders; full recursive scan
+                        will still index all subfolders.
+                      </p>
+                    )}
+                  </motion.div>
+                ) : (
+                  <p className="text-xs text-zinc-500">
+                    Inspecting folder hierarchy...
+                  </p>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {progress && progress.status !== "idle" && (
           <div className="mt-3.5 space-y-2 rounded-xl border border-white/[0.06] bg-zinc-950/70 p-3.5">
             <div className="flex items-center justify-between gap-2 text-xs text-zinc-400">
@@ -410,25 +687,42 @@ export function FolderScanner({
           </div>
 
           {syncedFolders.length > 0 && (
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-              <input
-                type="text"
-                value={folderFilter}
-                onChange={(e) => setFolderFilter(e.target.value)}
-                placeholder="Filter folders..."
-                className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/80 py-1.5 pl-8 pr-7 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
-              />
-              {folderFilter && (
+            <div className="flex flex-wrap items-center gap-2">
+              {(stats?.missing_previews ?? 0) > 0 && (
                 <button
                   type="button"
-                  onClick={() => setFolderFilter("")}
-                  aria-label="Clear filter"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                  disabled={isRunning}
+                  onClick={handleGenerateMissingPreviews}
+                  title="Generate 2048px WebP smart previews for already-synced photos without re-running face detection"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  <X className="h-3 w-3" />
+                  <Images className="h-3.5 w-3.5 text-amber-300" />
+                  <span>
+                    Generate Smart Previews (
+                    {stats?.missing_previews?.toLocaleString()})
+                  </span>
                 </button>
               )}
+              <div className="relative w-full sm:w-64">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                <input
+                  type="text"
+                  value={folderFilter}
+                  onChange={(e) => setFolderFilter(e.target.value)}
+                  placeholder="Filter folders..."
+                  className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/80 py-1.5 pl-8 pr-7 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
+                />
+                {folderFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setFolderFilter("")}
+                    aria-label="Clear filter"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -484,13 +778,13 @@ export function FolderScanner({
                 return (
                   <motion.div
                     key={folder.id}
-                    layout
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, scale: 0.97 }}
                     transition={{
                       duration: 0.2,
-                      delay: Math.min(idx * 0.025, 0.18),
+                      delay: Math.min(idx * 0.02, 0.12),
+                      ease: [0.22, 1, 0.36, 1],
                     }}
                     onClick={() =>
                       !isEditing && setFolderPath(folder.folder_path)
@@ -512,7 +806,7 @@ export function FolderScanner({
                     <div>
                       <div className="flex items-start justify-between gap-2">
                         <div
-                          className="flex min-w-0 flex-1 items-center gap-2.5"
+                          className="flex min-w-0 flex-1 items-start gap-2.5"
                           onClick={(e) => isEditing && e.stopPropagation()}
                         >
                           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-500/20 bg-emerald-500/10 text-emerald-400">
@@ -555,8 +849,8 @@ export function FolderScanner({
                               </button>
                             </div>
                           ) : (
-                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                              <h3 className="truncate text-sm font-semibold text-zinc-100">
+                            <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                              <h3 className="break-words text-sm font-semibold leading-snug text-zinc-100">
                                 {displayName}
                               </h3>
                               <button
@@ -566,9 +860,9 @@ export function FolderScanner({
                                   startEditingFolder(folder);
                                 }}
                                 title="Rename folder label"
-                                className="rounded-md p-1 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-zinc-200 group-hover:opacity-100"
+                                className="shrink-0 rounded-md p-0.5 text-zinc-500 opacity-0 transition hover:bg-zinc-800 hover:text-zinc-200 group-hover:opacity-100"
                               >
-                                <Pencil className="h-3 w-3" />
+                                <Pencil className="h-3.5 w-3.5" />
                               </button>
                             </div>
                           )}
@@ -609,6 +903,31 @@ export function FolderScanner({
                             </button>
                             <button
                               type="button"
+                              disabled={folder.is_connected === false}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setError(null);
+                                try {
+                                  await revealFolderInFinder(folder.id);
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Failed to open folder in Finder"
+                                  );
+                                }
+                              }}
+                              title={
+                                folder.is_connected === false
+                                  ? "Drive offline"
+                                  : "Open folder in Finder"
+                              }
+                              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               disabled={isRunning}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -623,13 +942,16 @@ export function FolderScanner({
                         )}
                       </div>
 
-                      <p className="mt-2.5 break-all font-mono text-[11px] leading-relaxed text-zinc-400">
+                      <p
+                        title={folder.folder_path}
+                        className="mt-2.5 break-words [overflow-wrap:anywhere] font-mono text-[11px] leading-relaxed text-zinc-400"
+                      >
                         {folder.folder_path}
                       </p>
                     </div>
 
-                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3 text-[11px]">
-                      <div className="flex items-center gap-1.5">
+                    <div className="mt-4 flex flex-col gap-2.5 border-t border-white/[0.06] pt-3 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 font-mono font-medium text-emerald-300">
                           <Database className="h-3 w-3" />
                           {folder.photo_count.toLocaleString()}
@@ -638,6 +960,28 @@ export function FolderScanner({
                           <Users className="h-3 w-3" />
                           {folder.face_count.toLocaleString()}
                         </span>
+                        {folder.storage_type === "external" ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-300">
+                            <HardDrive className="h-3 w-3" />
+                            External
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-zinc-700/60 bg-zinc-800/70 px-2 py-0.5 font-medium text-zinc-300">
+                            <Laptop className="h-3 w-3" />
+                            Internal
+                          </span>
+                        )}
+                        {folder.storage_type === "external" &&
+                          (folder.is_connected === false ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 font-medium text-rose-300">
+                              <WifiOff className="h-3 w-3" />
+                              Offline
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-300">
+                              Connected
+                            </span>
+                          ))}
                       </div>
 
                       <span className="inline-flex items-center gap-1 text-[10px] text-zinc-500">
