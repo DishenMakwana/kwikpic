@@ -222,7 +222,9 @@ export function PhotoTimelineView({
     return months;
   }, [matches, groupByDate]);
 
-  const selectionActive = Boolean(selectable && selectedIds && selectedIds.size > 0);
+  const selectionActive = Boolean(
+    selectable && selectedIds && selectedIds.size > 0
+  );
 
   return (
     <div ref={containerRef} className="space-y-9">
@@ -322,197 +324,207 @@ export function PhotoTimelineView({
                   )}
 
                   <div className="flex flex-col gap-1">
-              {rows.map((row, rIdx) => (
-                <div key={rIdx} className="flex items-stretch gap-1">
-                  {row.items.map(({ match, globalIndex, width }) => {
-                    const isSelected = Boolean(
-                      selectable && selectedIds?.has(match.photo_id)
-                    );
-                    const isFav = Boolean(match.is_favorite);
-                    const faceBoxes =
-                      match.matched_faces && match.matched_faces.length > 0
-                        ? match.matched_faces
-                        : [
-                            {
-                              ref_index: 0,
-                              bbox: match.bbox,
-                              similarity: match.similarity,
-                            },
-                          ];
+                    {rows.map((row, rIdx) => (
+                      <div key={rIdx} className="flex items-stretch gap-1">
+                        {row.items.map(({ match, globalIndex, width }) => {
+                          const isSelected = Boolean(
+                            selectable && selectedIds?.has(match.photo_id)
+                          );
+                          const isFav = Boolean(match.is_favorite);
+                          const faceBoxes =
+                            match.matched_faces &&
+                            match.matched_faces.length > 0
+                              ? match.matched_faces
+                              : [
+                                  {
+                                    ref_index: 0,
+                                    bbox: match.bbox,
+                                    similarity: match.similarity,
+                                  },
+                                ];
 
-                    return (
-                      <div
-                        key={match.photo_id}
-                        onClick={() => {
-                          if (selectionActive && onToggleSelect) {
-                            onToggleSelect(match.photo_id);
-                          } else {
-                            onSelectMatch(match, globalIndex);
-                          }
-                        }}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            if (selectionActive && onToggleSelect) {
-                              onToggleSelect(match.photo_id);
-                            } else {
-                              onSelectMatch(match, globalIndex);
-                            }
-                          }
-                        }}
-                        style={{
-                          width: `${width}px`,
-                          height: `${row.height}px`,
-                        }}
-                        className={`group relative shrink-0 cursor-pointer overflow-hidden text-left transition-[width,height,padding,background-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] animate-[photoTileIn_260ms_cubic-bezier(0.22,1,0.36,1)] focus:outline-none ${
-                          isSelected
-                            ? "bg-zinc-900 p-1.5 ring-1 ring-inset ring-[#A8C7FA]/80"
-                            : "bg-zinc-900"
-                        }`}
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={thumbnailUrl(match.photo_id)}
-                          alt={match.filename}
-                          loading="lazy"
-                          className={`h-full w-full object-cover transition duration-300 ${
-                            isSelected
-                              ? "rounded-sm"
-                              : "group-hover:scale-[1.03]"
-                          }`}
-                        />
-
-                        {selectable && onToggleSelect && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleSelect(match.photo_id);
-                            }}
-                            aria-label={
-                              isSelected ? "Deselect photo" : "Select photo"
-                            }
-                            className="absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center"
-                          >
-                            <span
-                              className={`flex h-4 w-4 items-center justify-center rounded-full transition ${
+                          return (
+                            <div
+                              key={match.photo_id}
+                              onClick={() => {
+                                if (selectionActive && onToggleSelect) {
+                                  onToggleSelect(match.photo_id);
+                                } else {
+                                  onSelectMatch(match, globalIndex);
+                                }
+                              }}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  if (selectionActive && onToggleSelect) {
+                                    onToggleSelect(match.photo_id);
+                                  } else {
+                                    onSelectMatch(match, globalIndex);
+                                  }
+                                }
+                              }}
+                              style={{
+                                width: `${width}px`,
+                                height: `${row.height}px`,
+                              }}
+                              className={`group relative shrink-0 cursor-pointer overflow-hidden text-left transition-[width,height,padding,background-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] animate-[photoTileIn_260ms_cubic-bezier(0.22,1,0.36,1)] focus:outline-none ${
                                 isSelected
-                                  ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
-                                  : selectionActive
-                                    ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
-                                    : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
+                                  ? "bg-zinc-900 p-1.5 ring-1 ring-inset ring-[#A8C7FA]/80"
+                                  : "bg-zinc-900"
                               }`}
                             >
-                              <Check className="h-2.5 w-2.5 stroke-[3]" />
-                            </span>
-                          </button>
-                        )}
-
-                        {showBoxes &&
-                          match.width > 0 &&
-                          match.height > 0 &&
-                          faceBoxes.map((mf, bIdx) => {
-                            const [x1, y1, x2, y2] = mf.bbox;
-                            const left = (x1 / match.width) * 100;
-                            const top = (y1 / match.height) * 100;
-                            const boxWidth = ((x2 - x1) / match.width) * 100;
-                            const boxHeight = ((y2 - y1) / match.height) * 100;
-                            const color = getFaceColor(
-                              mf.ref_index,
-                              isMultiFace
-                            );
-                            return (
-                              <div
-                                key={bIdx}
-                                className="pointer-events-none absolute rounded-sm border-2 shadow-[0_0_0_1px_rgba(0,0,0,0.45)]"
-                                style={{
-                                  left: `${left}%`,
-                                  top: `${top}%`,
-                                  width: `${boxWidth}%`,
-                                  height: `${boxHeight}%`,
-                                  borderColor: color.hex,
-                                }}
-                              />
-                            );
-                          })}
-
-                        {(showSimilarity || showFavoriteToggle) && (
-                          <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5">
-                            {showSimilarity && (
-                              <span className="rounded bg-black/65 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
-                                {Math.round(match.similarity * 100)}%
-                              </span>
-                            )}
-
-                            {showFavoriteToggle && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onToggleFavorite?.(match.photo_id, !isFav);
-                                }}
-                                title={
-                                  isFav
-                                    ? "Remove from Favorites"
-                                    : "Mark as Favorite"
-                                }
-                                aria-label={
-                                  isFav
-                                    ? "Remove from Favorites"
-                                    : "Mark as Favorite"
-                                }
-                                className={`pointer-events-auto flex h-6 w-6 items-center justify-center rounded-full transition ${
-                                  isFav
-                                    ? "opacity-100 hover:scale-110"
-                                    : "opacity-0 hover:scale-110 group-hover:opacity-100"
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={thumbnailUrl(match.photo_id)}
+                                alt={match.filename}
+                                loading="lazy"
+                                className={`h-full w-full object-cover transition duration-300 ${
+                                  isSelected
+                                    ? "rounded-sm"
+                                    : "group-hover:scale-[1.03]"
                                 }`}
-                              >
-                                <Star
-                                  className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
-                                    isFav
-                                      ? "fill-white text-white"
-                                      : "text-white/90"
-                                  }`}
-                                />
-                              </button>
-                            )}
-                          </div>
-                        )}
+                              />
 
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 py-2 opacity-0 transition group-hover:opacity-100">
-                          <span className="truncate text-[11px] font-medium text-white">
-                            {match.filename}
-                          </span>
-                          <div className="pointer-events-auto flex shrink-0 items-center gap-1">
-                            <a
-                              href={fullImageUrl(match.photo_id)}
-                              download={getDownloadFilename(match.filename)}
-                              onClick={(e) => e.stopPropagation()}
-                              title="Download"
-                              className="rounded bg-black/60 p-1 text-zinc-200 transition hover:bg-black/85 hover:text-white"
-                            >
-                              <Download className="h-3 w-3" />
-                            </a>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void revealInFinder(match.photo_id);
-                              }}
-                              title="Reveal in Finder"
-                              className="rounded bg-black/60 p-1 text-zinc-200 transition hover:bg-black/85 hover:text-white"
-                            >
-                              <FolderOpen className="h-3 w-3" />
-                            </button>
-                          </div>
-                        </div>
+                              {selectable && onToggleSelect && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onToggleSelect(match.photo_id);
+                                  }}
+                                  aria-label={
+                                    isSelected
+                                      ? "Deselect photo"
+                                      : "Select photo"
+                                  }
+                                  className="absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center"
+                                >
+                                  <span
+                                    className={`flex h-4 w-4 items-center justify-center rounded-full transition ${
+                                      isSelected
+                                        ? "bg-[#A8C7FA] text-[#041E49] opacity-100 shadow-md"
+                                        : selectionActive
+                                          ? "bg-black/50 text-white/80 opacity-100 ring-1 ring-white/55 hover:bg-black/75"
+                                          : "bg-black/45 text-white/80 opacity-0 ring-1 ring-white/55 hover:bg-black/75 group-hover:opacity-100"
+                                    }`}
+                                  >
+                                    <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                  </span>
+                                </button>
+                              )}
+
+                              {showBoxes &&
+                                match.width > 0 &&
+                                match.height > 0 &&
+                                faceBoxes.map((mf, bIdx) => {
+                                  const [x1, y1, x2, y2] = mf.bbox;
+                                  const left = (x1 / match.width) * 100;
+                                  const top = (y1 / match.height) * 100;
+                                  const boxWidth =
+                                    ((x2 - x1) / match.width) * 100;
+                                  const boxHeight =
+                                    ((y2 - y1) / match.height) * 100;
+                                  const color = getFaceColor(
+                                    mf.ref_index,
+                                    isMultiFace
+                                  );
+                                  return (
+                                    <div
+                                      key={bIdx}
+                                      className="pointer-events-none absolute rounded-sm border-2 shadow-[0_0_0_1px_rgba(0,0,0,0.45)]"
+                                      style={{
+                                        left: `${left}%`,
+                                        top: `${top}%`,
+                                        width: `${boxWidth}%`,
+                                        height: `${boxHeight}%`,
+                                        borderColor: color.hex,
+                                      }}
+                                    />
+                                  );
+                                })}
+
+                              {(showSimilarity || showFavoriteToggle) && (
+                                <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5">
+                                  {showSimilarity && (
+                                    <span className="rounded bg-black/65 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
+                                      {Math.round(match.similarity * 100)}%
+                                    </span>
+                                  )}
+
+                                  {showFavoriteToggle && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onToggleFavorite?.(
+                                          match.photo_id,
+                                          !isFav
+                                        );
+                                      }}
+                                      title={
+                                        isFav
+                                          ? "Remove from Favorites"
+                                          : "Mark as Favorite"
+                                      }
+                                      aria-label={
+                                        isFav
+                                          ? "Remove from Favorites"
+                                          : "Mark as Favorite"
+                                      }
+                                      className={`pointer-events-auto flex h-6 w-6 items-center justify-center rounded-full transition ${
+                                        isFav
+                                          ? "opacity-100 hover:scale-110"
+                                          : "opacity-0 hover:scale-110 group-hover:opacity-100"
+                                      }`}
+                                    >
+                                      <Star
+                                        className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
+                                          isFav
+                                            ? "fill-white text-white"
+                                            : "text-white/90"
+                                        }`}
+                                      />
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 py-2 opacity-0 transition group-hover:opacity-100">
+                                <span className="truncate text-[11px] font-medium text-white">
+                                  {match.filename}
+                                </span>
+                                <div className="pointer-events-auto flex shrink-0 items-center gap-1">
+                                  <a
+                                    href={fullImageUrl(match.photo_id)}
+                                    download={getDownloadFilename(
+                                      match.filename
+                                    )}
+                                    onClick={(e) => e.stopPropagation()}
+                                    title="Download"
+                                    className="rounded bg-black/60 p-1 text-zinc-200 transition hover:bg-black/85 hover:text-white"
+                                  >
+                                    <Download className="h-3 w-3" />
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void revealInFinder(match.photo_id);
+                                    }}
+                                    title="Reveal in Finder"
+                                    className="rounded bg-black/60 p-1 text-zinc-200 transition hover:bg-black/85 hover:text-white"
+                                  >
+                                    <FolderOpen className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
-                    );
-                  })}
-                </div>
-              ))}
+                    ))}
                   </div>
                 </div>
               );

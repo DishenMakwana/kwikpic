@@ -40,6 +40,7 @@ import {
 } from "@/lib/api";
 import type { SyncedPhotosViewProps } from "@/types/components";
 import type {
+  AllPhotosResponse,
   LibraryStats,
   SearchMatch,
   SyncedFolder,
@@ -55,7 +56,11 @@ function getFolderLabel(folder: SyncedFolder): string {
   return parts[parts.length - 1] || folder.folder_path;
 }
 
-export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
+export function SyncedPhotosView({
+  mode,
+  initialStats = null,
+  initialPhotosData = null,
+}: SyncedPhotosViewProps): JSX.Element {
   const isFavorites = mode === "favorites";
   const router = useRouter();
   const pathname = usePathname();
@@ -74,11 +79,13 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
       : null;
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [stats, setStats] = useState<LibraryStats | null>(null);
-  const [photos, setPhotos] = useState<SearchMatch[]>([]);
-  const [total, setTotal] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [stats, setStats] = useState<LibraryStats | null>(initialStats);
+  const [photos, setPhotos] = useState<SearchMatch[]>(
+    initialPhotosData?.photos ?? []
+  );
+  const [total, setTotal] = useState(initialPhotosData?.total ?? 0);
+  const [hasMore, setHasMore] = useState(initialPhotosData?.has_more ?? false);
+  const [loading, setLoading] = useState(!initialPhotosData);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -105,9 +112,12 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
     setError,
     setNotice,
     removeOnUnfavorite: isFavorites,
-    onUnfavoriteCountChange: (delta) =>
-      setTotal((t) => Math.max(0, t + delta)),
+    onUnfavoriteCountChange: (delta) => {
+      sessionCacheRef.current.clear();
+      setTotal((t) => Math.max(0, t + delta));
+    },
     onDeleted: async (deletedCount) => {
+      sessionCacheRef.current.clear();
       setTotal((t) => Math.max(0, t - deletedCount));
       const freshStats = await fetchStats().catch(() => null);
       if (freshStats) setStats(freshStats);
@@ -117,6 +127,15 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement>(null);
   const folderMenuRef = useRef<HTMLDivElement>(null);
   const loadingMoreRef = useRef(false);
+  const sessionCacheRef = useRef<Map<string, AllPhotosResponse>>(new Map());
+
+  const currentFilterKey = `${mode}:${sortOrder}:${selectedFolderId ?? "all"}:${selectedStorageType ?? "all"}`;
+
+  useEffect(() => {
+    if (initialPhotosData && !sessionCacheRef.current.has(currentFilterKey)) {
+      sessionCacheRef.current.set(currentFilterKey, initialPhotosData);
+    }
+  }, [initialPhotosData, currentFilterKey]);
 
   useEffect(() => {
     if (orderParam !== "asc" && orderParam !== "desc") {
@@ -163,6 +182,15 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
     let cancelled = false;
 
     async function loadInitial() {
+      const sessionHit = sessionCacheRef.current.get(currentFilterKey);
+      if (sessionHit) {
+        setPhotos(sessionHit.photos);
+        setTotal(sessionHit.total);
+        setHasMore(sessionHit.has_more);
+        setLoading(false);
+        return;
+      }
+
       const cachedStats = getCachedStats();
       if (cachedStats) setStats(cachedStats);
       const cached = getCachedPhotos({
@@ -197,6 +225,7 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
         ]);
         if (cancelled) return;
         if (statsData) setStats(statsData);
+        sessionCacheRef.current.set(currentFilterKey, res);
         setPhotos(res.photos);
         setTotal(res.total);
         setHasMore(res.has_more);
@@ -214,7 +243,14 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [sortOrder, selectedFolderId, isFavorites, selectedStorageType]);
+  }, [
+    currentFilterKey,
+    sortOrder,
+    selectedFolderId,
+    isFavorites,
+    selectedStorageType,
+    setSelectedIds,
+  ]);
 
   const loadMore = useCallback(async () => {
     if (loading || loadingMoreRef.current || !hasMore) return;
@@ -244,7 +280,14 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [loading, hasMore, photos.length, sortOrder, selectedFolderId, isFavorites]);
+  }, [
+    loading,
+    hasMore,
+    photos.length,
+    sortOrder,
+    selectedFolderId,
+    isFavorites,
+  ]);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -332,8 +375,7 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
 
               <div className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center rounded-full border border-emerald-800/70 bg-emerald-950/60 px-3 py-1 text-xs font-semibold text-emerald-300">
-                  {total.toLocaleString()}{" "}
-                  {total === 1 ? "photo" : "photos"}
+                  {total.toLocaleString()} {total === 1 ? "photo" : "photos"}
                 </span>
 
                 <div
@@ -561,7 +603,9 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
                   )}
                 </div>
                 <p className="text-sm font-medium text-zinc-300">
-                  {isFavorites ? "No favorite photos yet" : "No synced photos yet"}
+                  {isFavorites
+                    ? "No favorite photos yet"
+                    : "No synced photos yet"}
                 </p>
                 <p className="mt-1 max-w-sm text-xs text-zinc-500">
                   {isFavorites
@@ -634,8 +678,7 @@ export function SyncedPhotosView({ mode }: SyncedPhotosViewProps): JSX.Element {
       <SelectionDock
         selectedCount={selectedCount}
         allSelected={
-          photos.length > 0 &&
-          photos.every((p) => selectedIds.has(p.photo_id))
+          photos.length > 0 && photos.every((p) => selectedIds.has(p.photo_id))
         }
         isFavoritesMode={isFavorites}
         downloadingZip={downloadingZip}

@@ -10,6 +10,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+echo "Clearing backend Python caches ..."
+find "$ROOT_DIR/backend" -path "$ROOT_DIR/backend/.venv" -prune -o -type d -name "__pycache__" -exec rm -rf {} +
+rm -rf "$ROOT_DIR/backend/.pytest_cache"
+
 echo "Starting FastAPI backend on http://127.0.0.1:8000 ..."
 (
   cd "$ROOT_DIR/backend"

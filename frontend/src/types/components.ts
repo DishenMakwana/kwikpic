@@ -1,6 +1,9 @@
 import type { ReactNode } from "react";
 import type {
+  AllPhotosResponse,
   LibraryStats,
+  Person,
+  PersonTimelineResponse,
   ReferenceFace,
   SearchMatch,
   SyncedFolder,
@@ -126,6 +129,27 @@ export interface SidebarProps {
 
 export interface SyncedPhotosViewProps {
   mode: "gallery" | "favorites";
+  initialStats?: LibraryStats | null;
+  initialPhotosData?: AllPhotosResponse | null;
+}
+
+export interface LibraryClientProps {
+  initialStats?: LibraryStats | null;
+}
+
+export interface FaceSearchClientProps {
+  initialStats?: LibraryStats | null;
+}
+
+export interface PeopleDirectoryClientProps {
+  initialStats?: LibraryStats | null;
+  initialPeople?: Person[] | null;
+}
+
+export interface PersonTimelineClientProps {
+  personId: number;
+  initialStats?: LibraryStats | null;
+  initialTimeline?: PersonTimelineResponse | null;
 }
 
 export interface SelectionDockProps {

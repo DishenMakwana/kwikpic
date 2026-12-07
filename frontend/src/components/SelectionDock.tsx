@@ -50,57 +50,57 @@ export function SelectionDock({
 
               <span className="mx-0.5 h-5 w-px bg-white/[0.1]" />
 
-            <button
-              type="button"
-              onClick={() => onBulkFavorite(!isFavoritesMode)}
-              className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
-            >
-              <Star
-                className={`h-3.5 w-3.5 ${
-                  isFavoritesMode
-                    ? "text-zinc-400"
-                    : "fill-amber-300 text-amber-300"
-                }`}
-              />
-              <span>{isFavoritesMode ? "Unfavorite" : "Favorite"}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => onBulkFavorite(!isFavoritesMode)}
+                className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+              >
+                <Star
+                  className={`h-3.5 w-3.5 ${
+                    isFavoritesMode
+                      ? "text-zinc-400"
+                      : "fill-amber-300 text-amber-300"
+                  }`}
+                />
+                <span>{isFavoritesMode ? "Unfavorite" : "Favorite"}</span>
+              </button>
 
-            <button
-              type="button"
-              disabled={downloadingZip}
-              onClick={onBulkDownloadZip}
-              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-500/25 transition hover:bg-emerald-400 disabled:opacity-50"
-            >
-              {downloadingZip ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {downloadingZip ? "Preparing ZIP..." : "Download ZIP"}
-              </span>
-            </button>
+              <button
+                type="button"
+                disabled={downloadingZip}
+                onClick={onBulkDownloadZip}
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-500/25 transition hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {downloadingZip ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {downloadingZip ? "Preparing ZIP..." : "Download ZIP"}
+                </span>
+              </button>
 
-            <button
-              type="button"
-              onClick={onRequestDelete}
-              className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/15 hover:text-rose-200"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Delete</span>
-            </button>
+              <button
+                type="button"
+                onClick={onRequestDelete}
+                className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/15 hover:text-rose-200"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Delete</span>
+              </button>
 
-            <span className="mx-0.5 h-5 w-px bg-white/[0.1]" />
+              <span className="mx-0.5 h-5 w-px bg-white/[0.1]" />
 
-            <button
-              type="button"
-              onClick={onClearSelection}
-              title="Clear selection"
-              aria-label="Clear selection"
-              className="rounded-full p-1.5 text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
-            >
-              <X className="h-4 w-4" />
-            </button>
+              <button
+                type="button"
+                onClick={onClearSelection}
+                title="Clear selection"
+                aria-label="Clear selection"
+                className="rounded-full p-1.5 text-zinc-400 transition hover:bg-white/[0.1] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           </motion.div>
         </div>

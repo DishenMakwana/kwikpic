@@ -1,6 +1,11 @@
 "use client";
 
-import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
+import {
+  useCallback,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import {
   bulkDeletePhotos,
   bulkSetFavorite,
@@ -45,8 +50,7 @@ export function usePhotoActions({
     setSelectedIds((prev) => {
       const next = new Set(prev);
       const allSelected =
-        groupPhotoIds.length > 0 &&
-        groupPhotoIds.every((id) => next.has(id));
+        groupPhotoIds.length > 0 && groupPhotoIds.every((id) => next.has(id));
       if (allSelected) {
         for (const id of groupPhotoIds) next.delete(id);
       } else {
@@ -105,7 +109,13 @@ export function usePhotoActions({
         );
       }
     },
-    [selectedIds, removeOnUnfavorite, onUnfavoriteCountChange, setPhotos, setError]
+    [
+      selectedIds,
+      removeOnUnfavorite,
+      onUnfavoriteCountChange,
+      setPhotos,
+      setError,
+    ]
   );
 
   const handleBulkDownloadZip = useCallback(async () => {

@@ -342,13 +342,15 @@ export function PhotoLightbox({
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          {/* Instant 0ms cached thumbnail base layer (stays opaque underneath to prevent black bleed/flicker) */}
+          {/* Instant 0ms cached thumbnail base layer (hidden immediately once decoded preview is visible) */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={thumbnailUrl(match.photo_id)}
             alt={match.filename}
             draggable={false}
-            className="max-h-screen max-w-screen object-contain"
+            className={`max-h-screen max-w-screen object-contain ${
+              loadedPhotoId === match.photo_id ? "invisible" : "visible"
+            }`}
             style={{
               width:
                 match.width > 0 && match.height > 0

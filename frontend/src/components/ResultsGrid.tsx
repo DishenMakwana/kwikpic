@@ -61,7 +61,9 @@ export function ResultsGrid({
   const [showBoxes, setShowBoxes] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [columnCount, setColumnCount] = useState(4);
-  const selectionActive = Boolean(selectable && selectedIds && selectedIds.size > 0);
+  const selectionActive = Boolean(
+    selectable && selectedIds && selectedIds.size > 0
+  );
 
   useEffect(() => {
     function updateColumns() {
@@ -292,7 +294,11 @@ export function ResultsGrid({
                 key={i}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: [0.4, 0.75, 0.4] }}
-                transition={{ duration: 1.2, repeat: Infinity, delay: i * 0.06 }}
+                transition={{
+                  duration: 1.2,
+                  repeat: Infinity,
+                  delay: i * 0.06,
+                }}
                 className="aspect-[3/4] rounded-2xl border border-white/[0.05] bg-zinc-900/80"
               />
             ))}
@@ -419,14 +425,10 @@ export function ResultsGrid({
                             onToggleFavorite?.(match.photo_id, !isFav);
                           }}
                           title={
-                            isFav
-                              ? "Remove from Favorites"
-                              : "Mark as Favorite"
+                            isFav ? "Remove from Favorites" : "Mark as Favorite"
                           }
                           aria-label={
-                            isFav
-                              ? "Remove from Favorites"
-                              : "Mark as Favorite"
+                            isFav ? "Remove from Favorites" : "Mark as Favorite"
                           }
                           className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full transition ${
                             isFav
@@ -436,9 +438,7 @@ export function ResultsGrid({
                         >
                           <Star
                             className={`h-4 w-4 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
-                              isFav
-                                ? "fill-white text-white"
-                                : "text-white/90"
+                              isFav ? "fill-white text-white" : "text-white/90"
                             }`}
                           />
                         </button>

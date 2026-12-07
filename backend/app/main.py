@@ -260,6 +260,7 @@ def create_app(
                 node_count += 1
                 direct_images = 0
                 synced_direct = 0
+                direct_size_bytes = 0
                 sub_dirs: list[Path] = []
 
                 try:
@@ -278,6 +279,10 @@ def create_app(
                         elif entry.is_file(follow_symlinks=False):
                             if Path(entry.name).suffix.lower() in exts:
                                 direct_images += 1
+                                try:
+                                    direct_size_bytes += entry.stat(follow_symlinks=False).st_size
+                                except OSError:
+                                    pass
                                 if entry.path in synced_paths:
                                     synced_direct += 1
                     except OSError:
@@ -295,6 +300,9 @@ def create_app(
 
                 total_images = direct_images + sum(c["total_images"] for c in children)
                 synced_total = synced_direct + sum(c["synced_total"] for c in children)
+                total_size_bytes = direct_size_bytes + sum(
+                    c["total_size_bytes"] for c in children
+                )
                 rel = "" if current == target else str(current.relative_to(target))
 
                 return {
@@ -303,6 +311,9 @@ def create_app(
                     "relative_path": rel,
                     "direct_images": direct_images,
                     "total_images": total_images,
+                    "direct_size_bytes": direct_size_bytes,
+                    "total_size_bytes": total_size_bytes,
+                    "total_size_mb": round(total_size_bytes / (1024 * 1024), 2),
                     "synced_direct": synced_direct,
                     "synced_total": synced_total,
                     "children": children,
@@ -315,6 +326,8 @@ def create_app(
                 "folder_path": str(target),
                 "storage_type": "external" if str(target).startswith("/Volumes/") else "internal",
                 "total_images": total_images,
+                "total_size_bytes": tree["total_size_bytes"],
+                "total_size_mb": tree["total_size_mb"],
                 "synced_images": synced_images,
                 "pending_images": max(0, total_images - synced_images),
                 "total_subfolders": max(0, node_count - 1),
@@ -954,8 +967,14 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="Select at least 2 saved people for a group."
             )
-        for mid in member_ids:
-            if not await asyncio.to_thread(db.get_person, mid, settings.default_threshold):
+        member_rows = await asyncio.gather(
+            *(
+                asyncio.to_thread(db.get_person, mid, settings.default_threshold)
+                for mid in member_ids
+            )
+        )
+        for mid, member_row in zip(member_ids, member_rows):
+            if not member_row:
                 raise HTTPException(status_code=404, detail=f"Person {mid} not found.")
 
         person = await asyncio.to_thread(db.create_group_person, clean_name, member_ids)
@@ -1010,11 +1029,11 @@ def create_app(
     async def _recompute_single_person(
         pid: int, min_similarity: float | None = None
     ) -> None:
-        person_row = await asyncio.to_thread(db.get_person, pid)
-        if not person_row:
-            return
-        emb_data = await asyncio.to_thread(db.get_person_embedding_data, pid)
-        if not emb_data:
+        person_row, emb_data = await asyncio.gather(
+            asyncio.to_thread(db.get_person, pid),
+            asyncio.to_thread(db.get_person_embedding_data, pid),
+        )
+        if not person_row or not emb_data:
             return
         avatar_path, target_emb = emb_data
         effective_thresh = (
@@ -1139,8 +1158,10 @@ def create_app(
         mean_vec, _ref_count = added
 
         effective_threshold = float(existing.get("default_threshold", 0.55))
-        await asyncio.to_thread(db.clear_person_matches, person_id)
-        records, matrix = await asyncio.to_thread(db.load_all_face_records)
+        _, (records, matrix) = await asyncio.gather(
+            asyncio.to_thread(db.clear_person_matches, person_id),
+            asyncio.to_thread(db.load_all_face_records),
+        )
         if records:
             sims = face_engine.cosine_similarities(mean_vec, matrix)
             match_rows = [

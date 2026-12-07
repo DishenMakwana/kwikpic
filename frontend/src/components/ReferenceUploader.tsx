@@ -285,7 +285,9 @@ export function ReferenceUploader({
                   Click to browse · JPG, PNG, HEIC, DNG
                 </p>
                 {convertError && (
-                  <p className="mt-1 text-[11px] text-red-400">{convertError}</p>
+                  <p className="mt-1 text-[11px] text-red-400">
+                    {convertError}
+                  </p>
                 )}
               </div>
               <button

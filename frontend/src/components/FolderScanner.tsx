@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type JSX } from "react";
+import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Check,
@@ -63,6 +63,43 @@ function formatLastSynced(iso: string | null | undefined): string {
   });
 }
 
+function sanitizeFolderPath(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(['"])([\s\S]*)\1$/);
+  return match ? match[2].trim() : raw;
+}
+
+function formatStorageSize(bytes?: number, mb?: number): string {
+  const totalBytes =
+    typeof bytes === "number"
+      ? bytes
+      : typeof mb === "number"
+        ? mb * 1024 * 1024
+        : 0;
+  const KB = 1024;
+  const MB = KB * 1024;
+  const GB = MB * 1024;
+  const TB = GB * 1024;
+
+  if (totalBytes >= TB) {
+    return `${(totalBytes / TB).toLocaleString(undefined, {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 2,
+    })} TB`;
+  }
+  if (totalBytes >= GB) {
+    return `${(totalBytes / GB).toLocaleString(undefined, {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 2,
+    })} GB`;
+  }
+  const mbVal = totalBytes / MB;
+  return `${mbVal.toLocaleString(undefined, {
+    minimumFractionDigits: mbVal > 0 && mbVal < 10 ? 1 : 0,
+    maximumFractionDigits: 1,
+  })} MB`;
+}
+
 function getFolderDisplayName(folder: SyncedFolder): string {
   const custom = folder.display_name?.trim();
   if (custom) return custom;
@@ -94,11 +131,20 @@ export function FolderScanner({
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
+  const treeCacheRef = useRef<Map<string, FolderTreePreview>>(new Map());
+  const lastPhotoCountRef = useRef<number | undefined>(stats?.photo_count);
 
   useEffect(() => {
     if (stats?.scan) {
       setProgress(stats.scan);
     }
+    if (
+      lastPhotoCountRef.current !== undefined &&
+      stats?.photo_count !== lastPhotoCountRef.current
+    ) {
+      treeCacheRef.current.clear();
+    }
+    lastPhotoCountRef.current = stats?.photo_count;
   }, [stats]);
 
   useEffect(() => {
@@ -110,6 +156,19 @@ export function FolderScanner({
       return;
     }
 
+    const sessionCached = treeCacheRef.current.get(trimmed);
+    if (sessionCached) {
+      setTreePreview(sessionCached);
+      setTreeError(null);
+      setTreeLoading(false);
+      const defaultExpanded = new Set<string>([sessionCached.tree.path]);
+      for (const child of sessionCached.tree.children) {
+        defaultExpanded.add(child.path);
+      }
+      setExpandedNodes(defaultExpanded);
+      return;
+    }
+
     let cancelled = false;
     const timer = setTimeout(async () => {
       setTreeLoading(true);
@@ -117,6 +176,7 @@ export function FolderScanner({
       try {
         const preview = await fetchFolderTreePreview(trimmed);
         if (cancelled) return;
+        treeCacheRef.current.set(trimmed, preview);
         setTreePreview(preview);
         const defaultExpanded = new Set<string>([preview.tree.path]);
         for (const child of preview.tree.children) {
@@ -127,9 +187,7 @@ export function FolderScanner({
         if (cancelled) return;
         setTreePreview(null);
         setTreeError(
-          err instanceof Error
-            ? err.message
-            : "Unable to read folder structure"
+          err instanceof Error ? err.message : "Unable to read folder structure"
         );
       } finally {
         if (!cancelled) setTreeLoading(false);
@@ -204,6 +262,9 @@ export function FolderScanner({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-zinc-900/90 px-2 py-0.5 font-mono text-[11px] text-zinc-400">
+              {formatStorageSize(node.total_size_bytes, node.total_size_mb)}
+            </span>
             <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.07] bg-zinc-900/90 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
               <Images className="h-3 w-3 text-zinc-400" />
               {node.total_images.toLocaleString()}
@@ -427,7 +488,7 @@ export function FolderScanner({
             <input
               type="text"
               value={folderPath}
-              onChange={(e) => setFolderPath(e.target.value)}
+              onChange={(e) => setFolderPath(sanitizeFolderPath(e.target.value))}
               placeholder="/Users/you/Pictures"
               className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/90 py-2.5 pl-10 pr-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
             />
@@ -557,6 +618,12 @@ export function FolderScanner({
                       transition={{ duration: 0.2 }}
                       className="flex flex-wrap items-center gap-1.5 text-[11px]"
                     >
+                      <span className="rounded-md border border-white/[0.08] bg-zinc-900 px-2 py-0.5 font-mono text-zinc-300">
+                        {formatStorageSize(
+                          treePreview.total_size_bytes,
+                          treePreview.total_size_mb
+                        )}
+                      </span>
                       <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-zinc-900 px-2 py-0.5 font-mono text-zinc-200">
                         <Images className="h-3 w-3 text-emerald-400" />
                         {treePreview.total_images.toLocaleString()} total

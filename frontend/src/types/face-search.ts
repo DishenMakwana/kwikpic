@@ -143,6 +143,9 @@ export interface FolderTreeNode {
   relative_path: string;
   direct_images: number;
   total_images: number;
+  direct_size_bytes?: number;
+  total_size_bytes?: number;
+  total_size_mb?: number;
   synced_direct: number;
   synced_total: number;
   children: FolderTreeNode[];
@@ -152,6 +155,8 @@ export interface FolderTreePreview {
   folder_path: string;
   storage_type: "internal" | "external";
   total_images: number;
+  total_size_bytes?: number;
+  total_size_mb?: number;
   synced_images: number;
   pending_images: number;
   total_subfolders: number;
