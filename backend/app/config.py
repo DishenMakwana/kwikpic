@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     tiled_detection: bool = True
     default_threshold: float = 0.55
     precompute_min_threshold: float = 0.25
+    face_strip_min_det_score: float = 0.72
+    face_strip_min_size_px: int = 64
+    face_strip_min_blur_score: float = 4.0
+    face_strip_max_yaw_ratio: float = 0.40
+    face_strip_min_eye_span_ratio: float = 0.24
     thumbnail_max_size: int = 480
     preview_max_size: int = 2048
     preview_webp_quality: int = 85

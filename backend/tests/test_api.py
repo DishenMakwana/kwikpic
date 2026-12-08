@@ -1074,3 +1074,148 @@ def test_generate_missing_previews_without_face_redetection(
         assert st_done["missing_previews"] == 0
         assert st_done["scan"]["indexed_new"] == 1
         assert st_done["scan"]["skipped"] == 1
+
+
+def test_photo_faces_and_face_crop(tmp_path: Path, test_schema: str) -> None:
+    photos_dir = tmp_path / "group_photos"
+    photos_dir.mkdir()
+    img_path = photos_dir / "group.png"
+    _make_png(img_path, (230, 20, 20))
+
+    thumb_dir = tmp_path / "thumbs"
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=thumb_dir,
+        engine=MockFaceEngine(),
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/index", json={"folder_path": str(photos_dir)})
+        for _ in range(50):
+            if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                break
+            time.sleep(0.05)
+
+        photos = client.get("/api/photos").json()["photos"]
+        pid = photos[0]["photo_id"]
+
+        # Save a person matching the red face
+        with img_path.open("rb") as fh:
+            create_res = client.post(
+                "/api/people",
+                files={"file": ("ref.png", fh, "image/png")},
+                data={"name": "Dishen", "face_index": "0", "threshold": "0.55"},
+            )
+            assert create_res.status_code == 200
+
+        faces_res = client.get(f"/api/photos/{pid}/faces")
+        assert faces_res.status_code == 200
+        faces = faces_res.json()["faces"]
+        assert len(faces) == 1
+        assert faces[0]["person"]["name"] == "Dishen"
+        fid = faces[0]["face_id"]
+
+        # Face crop from original
+        crop_res = client.get(f"/api/faces/{fid}/crop")
+        assert crop_res.status_code == 200
+        assert crop_res.headers["content-type"] == "image/jpeg"
+
+        # Offline preview fallback for face crop
+        (tmp_path / "face_crops" / f"{fid}.jpg").unlink()
+        img_path.unlink()
+        offline_crop_res = client.get(f"/api/faces/{fid}/crop")
+        assert offline_crop_res.status_code == 200
+        assert offline_crop_res.headers["content-type"] == "image/jpeg"
+        assert offline_crop_res.headers["cache-control"] == "public, max-age=3600"
+
+
+def test_pose_and_blur_metrics() -> None:
+    import cv2
+    from app.services.face_engine import compute_face_blur_score, compute_pose_metrics
+
+    # Frontal face: eyes at 30 and 70 inside [0, 0, 100, 100], nose centered at 50
+    yaw_front, span_front = compute_pose_metrics(
+        [0.0, 0.0, 100.0, 100.0],
+        [[30.0, 35.0], [70.0, 35.0], [50.0, 55.0], [35.0, 75.0], [65.0, 75.0]],
+    )
+    assert yaw_front == 0.0
+    assert span_front == 0.4
+
+    # Extreme side profile: collapsed eyes and nose far to the left
+    yaw_side, span_side = compute_pose_metrics(
+        [0.0, 0.0, 100.0, 100.0],
+        [[25.0, 35.0], [38.0, 35.0], [10.0, 55.0], [20.0, 75.0], [32.0, 75.0]],
+    )
+    assert yaw_side > 0.40
+    assert span_side < 0.24
+
+    # Sharp textured face vs heavy Gaussian blur
+    sharp = np.zeros((200, 200, 3), dtype=np.uint8)
+    sharp[::4, ::4] = 255
+    sharp[2::4, 2::4] = 200
+    blurred = cv2.GaussianBlur(sharp, (31, 31), 10.0)
+    assert compute_face_blur_score(sharp, [10.0, 10.0, 190.0, 190.0]) > 4.0
+    assert compute_face_blur_score(blurred, [10.0, 10.0, 190.0, 190.0]) < 4.0
+
+
+def test_photo_faces_strip_filters_quality_and_keeps_saved_people(
+    tmp_path: Path, test_schema: str
+) -> None:
+    from datetime import datetime, timezone
+    from app.db import Database
+
+    db = Database(
+        database_url=os.environ.get(
+            "TEST_DATABASE_URL",
+            "postgresql://postgres:root1234@127.0.0.1:5432/postgres",
+        ),
+        schema=test_schema,
+    )
+    img_path = tmp_path / "party.jpg"
+    _make_png(img_path, (100, 120, 140))
+
+    def _unit_vec(seed: int) -> np.ndarray:
+        v = np.zeros(512, dtype=np.float32)
+        v[seed] = 1.0
+        return v
+
+    emb_saved = _unit_vec(0)
+    photo_ids = db.batch_upsert_photo_faces(
+        [
+            {
+                "path": str(img_path),
+                "filename": "party.jpg",
+                "width": 1000,
+                "height": 1000,
+                "mtime": 1.0,
+                "file_size": 1000,
+                "taken_at": datetime.now(timezone.utc),
+                "indexed_at": datetime.now(timezone.utc),
+                "faces": [
+                    # 0: low det_score -> excluded
+                    ([10.0, 10.0, 110.0, 110.0], 0.65, _unit_vec(1), 120.0, 0.1, 0.42),
+                    # 1: sharp + frontal + high det_score -> included
+                    ([120.0, 10.0, 220.0, 110.0], 0.90, _unit_vec(2), 120.0, 0.1, 0.42),
+                    # 2: blurry -> excluded
+                    ([240.0, 10.0, 340.0, 110.0], 0.90, _unit_vec(3), 2.0, 0.1, 0.42),
+                    # 3: extreme side profile -> excluded
+                    ([360.0, 10.0, 460.0, 110.0], 0.90, _unit_vec(4), 120.0, 0.7, 0.16),
+                    # 4: saved person (even with low det/blur/pose) -> included
+                    ([480.0, 10.0, 580.0, 110.0], 0.65, emb_saved, 2.0, 0.7, 0.16),
+                ],
+            }
+        ]
+    )
+    pid = photo_ids[0]
+    person = db.create_person("Dishen", emb_saved, None, 0.55)
+    records, _ = db.load_all_face_records()
+    saved_face_rec = next(r for r in records if int(r["bbox"][0]) == 480)
+    db.upsert_person_matches(
+        [(person["id"], pid, saved_face_rec["face_id"], 0.99, saved_face_rec["bbox"])]
+    )
+
+    visible = db.get_photo_faces_with_people(pid)
+    assert len(visible) == 2
+    assert [int(f["bbox"][0]) for f in visible] == [120, 480]
+    assert visible[0]["person"] is None
+    assert visible[1]["person"]["name"] == "Dishen"

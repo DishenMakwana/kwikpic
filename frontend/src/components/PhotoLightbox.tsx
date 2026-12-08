@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import { useRouter } from "next/navigation";
 import {
   Check,
   ChevronLeft,
@@ -10,17 +11,21 @@ import {
   FolderOpen,
   Loader2,
   MapPin,
+  Search,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import {
+  faceCropUrl,
+  fetchPhotoFaces,
   fullImageUrl,
   previewImageUrl,
   revealInFinder,
   thumbnailUrl,
 } from "@/lib/api";
 import type { PhotoLightboxProps } from "@/types/components";
+import type { PhotoFaceItem } from "@/types/face-search";
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 4;
@@ -32,12 +37,15 @@ export function PhotoLightbox({
   onSelectIndex,
   showSimilarity = true,
 }: PhotoLightboxProps): JSX.Element | null {
+  const router = useRouter();
   const [copied, setCopied] = useState(false);
   const [openingFinder, setOpeningFinder] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [loadedPhotoId, setLoadedPhotoId] = useState<number | null>(null);
+  const [photoFaces, setPhotoFaces] = useState<PhotoFaceItem[]>([]);
+  const facesCacheRef = useRef<Map<number, PhotoFaceItem[]>>(new Map());
 
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -140,6 +148,30 @@ export function PhotoLightbox({
       }
     }
   }, [activeIndex, matches, resetZoom]);
+
+  // Load detected faces (filtered for clarity on backend) for the current photo
+  useEffect(() => {
+    const pid = match?.photo_id;
+    if (!pid) {
+      setPhotoFaces([]);
+      return;
+    }
+    const cached = facesCacheRef.current.get(pid);
+    if (cached) {
+      setPhotoFaces(cached);
+      return;
+    }
+    let cancelled = false;
+    setPhotoFaces([]);
+    void fetchPhotoFaces(pid).then((faces) => {
+      if (cancelled) return;
+      facesCacheRef.current.set(pid, faces);
+      setPhotoFaces(faces);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [match?.photo_id]);
 
   // Native non-passive wheel listener for smooth zoom-to-cursor & trackpad pinch
   useEffect(() => {
@@ -556,8 +588,67 @@ export function PhotoLightbox({
             </a>
           </div>
 
-          {/* Right spacer to keep zoom pill centered */}
-          <div className="hidden lg:block" />
+          {/* Bottom-Right Faces Strip (Apple Photos style) */}
+          <div className="flex min-w-0 justify-center lg:justify-end">
+            {photoFaces.length > 0 && (
+              <div className="pointer-events-auto flex max-w-[484px] snap-x snap-mandatory items-start gap-1 overflow-x-auto px-1 py-1 [scrollbar-width:thin]">
+                {[...photoFaces]
+                  .sort(
+                    (a, b) =>
+                      Number(Boolean(b.person?.name)) -
+                      Number(Boolean(a.person?.name))
+                  )
+                  .map((face) => {
+                    const matchedPerson = face.person;
+                    const matchedName = matchedPerson?.name;
+                    return (
+                      <button
+                        key={face.face_id}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectIndex(null);
+                          if (matchedPerson) {
+                            router.push(`/people/${matchedPerson.id}`);
+                          } else {
+                            router.push(`/?face_id=${face.face_id}`);
+                          }
+                        }}
+                        title={
+                          matchedPerson
+                            ? `${matchedPerson.name} — View person details`
+                            : "Search this face & save person"
+                        }
+                        className="group/face flex w-11 shrink-0 snap-start flex-col items-center gap-1 text-center"
+                      >
+                        <div
+                          className={`relative h-8 w-8 overflow-hidden rounded-full bg-zinc-900 shadow-md transition duration-150 group-hover/face:scale-105 ${
+                            matchedName
+                              ? "ring-1 ring-white/95 group-hover/face:ring-emerald-400"
+                              : "ring-1 ring-white/75 group-hover/face:ring-sky-400"
+                          }`}
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={faceCropUrl(face.face_id)}
+                            alt={matchedName ?? "Detected face"}
+                            className="h-full w-full object-cover"
+                          />
+                          <span className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition group-hover/face:opacity-100">
+                            <Search className="h-3 w-3 text-white" />
+                          </span>
+                        </div>
+                        {matchedName && (
+                          <span className="w-full truncate text-[10px] font-medium text-zinc-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
+                            {matchedName}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

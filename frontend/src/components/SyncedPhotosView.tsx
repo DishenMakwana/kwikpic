@@ -354,9 +354,9 @@ export function SyncedPhotosView({
         stats={stats}
       />
 
-      <main className="min-w-0 flex-1 p-5 sm:p-7 lg:p-8">
-        <PageTransition className="w-full space-y-6">
-          <section className="rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 shadow-xl shadow-black/20">
+      <main className="flex min-w-0 flex-1 flex-col p-5 sm:p-7 lg:p-8">
+        <PageTransition className="flex w-full flex-1 flex-col space-y-6">
+          <section className="flex flex-1 flex-col rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 shadow-xl shadow-black/20">
             <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
               <div>
                 <h1 className="text-base font-semibold text-zinc-100">
@@ -594,7 +594,7 @@ export function SyncedPhotosView({
                 ))}
               </div>
             ) : photos.length === 0 ? (
-              <div className="flex min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-14 text-center">
+              <div className="flex min-h-[320px] flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-zinc-950/40 py-14 text-center">
                 <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-900 ring-1 ring-white/[0.08]">
                   {isFavorites ? (
                     <Star className="h-6 w-6 text-zinc-500" />

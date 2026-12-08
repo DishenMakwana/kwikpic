@@ -488,7 +488,9 @@ export function FolderScanner({
             <input
               type="text"
               value={folderPath}
-              onChange={(e) => setFolderPath(sanitizeFolderPath(e.target.value))}
+              onChange={(e) =>
+                setFolderPath(sanitizeFolderPath(e.target.value))
+              }
               placeholder="/Users/you/Pictures"
               className="w-full rounded-xl border border-white/[0.08] bg-zinc-950/90 py-2.5 pl-10 pr-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
             />

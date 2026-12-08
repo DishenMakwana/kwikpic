@@ -7,6 +7,7 @@ import type {
   LibraryStats,
   Person,
   PersonTimelineResponse,
+  PhotoFaceItem,
   ScanProgress,
   SearchResponse,
 } from "@/types/face-search";
@@ -242,14 +243,21 @@ export async function convertToBrowserImage(file: File): Promise<File> {
 }
 
 export async function searchByFace(
-  file: File,
+  file: File | null,
   threshold: number,
-  faceIndices: number[]
+  faceIndices: number[],
+  faceId?: number | null
 ): Promise<SearchResponse> {
   const normalized = faceIndices.length > 0 ? faceIndices : [0];
-  const uploadFile = await prepareReferenceImageFile(file);
   const form = new FormData();
-  form.append("file", uploadFile);
+  if (faceId != null) {
+    form.append("face_id", String(faceId));
+  } else if (file) {
+    const uploadFile = await prepareReferenceImageFile(file);
+    form.append("file", uploadFile);
+  } else {
+    throw new Error("Reference image or face_id is required");
+  }
   form.append("threshold", String(threshold));
   form.append("face_index", String(normalized[0]));
   form.append("face_indices", normalized.join(","));
@@ -275,6 +283,23 @@ export function fullImageUrl(photoId: number): string {
 
 export function previewImageUrl(photoId: number): string {
   return `/api/images/${photoId}?prefer_preview=true`;
+}
+
+export function faceCropUrl(faceId: number): string {
+  return `/api/faces/${faceId}/crop`;
+}
+
+export async function fetchPhotoFaces(
+  photoId: number
+): Promise<PhotoFaceItem[]> {
+  const res = await fetch(`/api/photos/${photoId}/faces`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    return [];
+  }
+  const data = (await res.json()) as { faces?: PhotoFaceItem[] };
+  return data.faces ?? [];
 }
 
 export async function revealInFinder(photoId: number): Promise<void> {
@@ -347,14 +372,21 @@ export async function fetchPeople(threshold?: number): Promise<Person[]> {
 }
 
 export async function createPerson(
-  file: File,
+  file: File | null,
   name: string,
   faceIndex = 0,
-  threshold = 0.55
+  threshold = 0.55,
+  faceId?: number | null
 ): Promise<Person> {
-  const uploadFile = await prepareReferenceImageFile(file);
   const form = new FormData();
-  form.append("file", uploadFile);
+  if (faceId != null) {
+    form.append("face_id", String(faceId));
+  } else if (file) {
+    const uploadFile = await prepareReferenceImageFile(file);
+    form.append("file", uploadFile);
+  } else {
+    throw new Error("Reference image or face_id is required");
+  }
   form.append("name", name.trim());
   form.append("face_index", String(faceIndex));
   form.append("threshold", String(threshold));

@@ -10,7 +10,11 @@ import numpy as np
 
 from app.config import settings
 from app.db import Database
-from app.services.face_engine import FaceEngine
+from app.services.face_engine import (
+    FaceEngine,
+    compute_face_blur_score,
+    compute_pose_metrics,
+)
 from app.services.image_loader import (
     extract_photo_metadata,
     load_pil_image,
@@ -424,7 +428,16 @@ class FolderIndexer:
         width, height = pil_img.size
         bgr = pil_to_bgr(pil_img)
         detected = self.engine.extract_faces(bgr)
-        faces_payload = [(f.bbox, f.det_score, f.embedding) for f in detected]
+        faces_payload = []
+        for f in detected:
+            blur_score = compute_face_blur_score(bgr, f.bbox)
+            if f.kps is not None:
+                yaw_ratio, eye_span_ratio = compute_pose_metrics(f.bbox, f.kps)
+            else:
+                yaw_ratio, eye_span_ratio = None, None
+            faces_payload.append(
+                (f.bbox, f.det_score, f.embedding, blur_score, yaw_ratio, eye_span_ratio)
+            )
         return {
             **meta,
             "pil_img": pil_img,

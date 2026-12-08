@@ -98,8 +98,14 @@ export interface ReferenceUploaderProps {
   detectedFaces: ReferenceFace[];
   refDimensions: { width: number; height: number } | null;
   isSearching: boolean;
-  onSearch: (file: File, faceIndices: number[], threshold: number) => void;
+  onSearch: (
+    file: File,
+    faceIndices: number[],
+    threshold: number,
+    faceId?: number | null
+  ) => void;
   onClear?: () => void;
+  initialFaceId?: number | null;
 }
 
 export interface ResultsGridProps {

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -22,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.db import Database
-from app.services.face_engine import FaceEngine
+from app.services.face_engine import FaceEngine, compute_face_blur_score
 from app.services.image_loader import (
     encode_jpeg_bytes,
     load_pil_image,
@@ -90,6 +92,8 @@ def create_app(
     resolved_preview_dir.mkdir(parents=True, exist_ok=True)
     resolved_people_dir = resolved_thumb_dir.parent / "people"
     resolved_people_dir.mkdir(parents=True, exist_ok=True)
+    resolved_face_crops_dir = resolved_thumb_dir.parent / "face_crops"
+    resolved_face_crops_dir.mkdir(parents=True, exist_ok=True)
     face_engine = engine or FaceEngine(
         model_name=settings.model_name,
         det_size=settings.det_size,
@@ -378,45 +382,67 @@ def create_app(
 
     @app.post("/api/search")
     async def search_faces(
-        file: UploadFile = File(...),
+        file: UploadFile | None = File(None),
         threshold: float = Form(settings.default_threshold),
         face_index: int = Form(0),
         face_indices: str | None = Form(None),
+        face_id: int | None = Form(None),
     ) -> dict:
         t_start = time.perf_counter()
-        raw = await file.read()
-        if not raw:
-            raise HTTPException(status_code=400, detail="Empty image upload.")
 
-        raw_hash = hashlib.sha256(raw).hexdigest()
-
-        def _extract_reference():
-            with ref_cache_lock:
-                cached = ref_cache.get(raw_hash)
-                if cached is not None:
-                    ref_cache.move_to_end(raw_hash)
-                    return cached
-
-            pil_img = load_pil_image(raw)
-            w, h = pil_img.size
-            bgr = pil_to_bgr(pil_img)
-            faces = _filter_reference_faces(face_engine.extract_faces(bgr))
-            result = (w, h, faces)
-            with ref_cache_lock:
-                ref_cache[raw_hash] = result
-                ref_cache.move_to_end(raw_hash)
-                while len(ref_cache) > ref_cache_max:
-                    ref_cache.popitem(last=False)
-            return result
-
-        try:
-            (ref_width, ref_height, ref_faces), (records, matrix) = await asyncio.gather(
-                asyncio.to_thread(_extract_reference),
-                asyncio.to_thread(db.load_all_face_records),
+        if face_id is not None:
+            records, matrix = await asyncio.to_thread(db.load_all_face_records)
+            found_idx = next(
+                (i for i, rec in enumerate(records) if rec["face_id"] == face_id),
+                None,
             )
-        except Exception as exc:
-            detail_msg = str(exc) or type(exc).__name__
-            raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}") from exc
+            if found_idx is None:
+                raise HTTPException(status_code=404, detail="Face not found.")
+            matched_rec = records[found_idx]
+            ref_width, ref_height = 320, 320
+            ref_faces = [
+                SimpleNamespace(
+                    embedding=matrix[found_idx],
+                    bbox=[0.0, 0.0, 320.0, 320.0],
+                    det_score=float(matched_rec.get("det_score") or 1.0),
+                )
+            ]
+        else:
+            if file is None:
+                raise HTTPException(status_code=400, detail="Reference image is required.")
+            raw = await file.read()
+            if not raw:
+                raise HTTPException(status_code=400, detail="Empty image upload.")
+
+            raw_hash = hashlib.sha256(raw).hexdigest()
+
+            def _extract_reference():
+                with ref_cache_lock:
+                    cached = ref_cache.get(raw_hash)
+                    if cached is not None:
+                        ref_cache.move_to_end(raw_hash)
+                        return cached
+
+                pil_img = load_pil_image(raw)
+                w, h = pil_img.size
+                bgr = pil_to_bgr(pil_img)
+                faces = _filter_reference_faces(face_engine.extract_faces(bgr))
+                result = (w, h, faces)
+                with ref_cache_lock:
+                    ref_cache[raw_hash] = result
+                    ref_cache.move_to_end(raw_hash)
+                    while len(ref_cache) > ref_cache_max:
+                        ref_cache.popitem(last=False)
+                return result
+
+            try:
+                (ref_width, ref_height, ref_faces), (records, matrix) = await asyncio.gather(
+                    asyncio.to_thread(_extract_reference),
+                    asyncio.to_thread(db.load_all_face_records),
+                )
+            except Exception as exc:
+                detail_msg = str(exc) or type(exc).__name__
+                raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}") from exc
 
         if not ref_faces:
             raise HTTPException(status_code=400, detail="No face detected in the reference image.")
@@ -741,6 +767,136 @@ def create_app(
             "skipped_offline_count": skipped_offline,
         }
 
+    @app.get("/api/photos/{photo_id}/faces")
+    async def get_photo_faces(photo_id: int) -> dict:
+        photo = await asyncio.to_thread(db.get_photo, photo_id)
+        if not photo:
+            raise HTTPException(status_code=404, detail="Photo not found.")
+        faces = await asyncio.to_thread(
+            db.get_photo_faces_with_people,
+            photo_id,
+            settings.face_strip_min_det_score,
+            settings.face_strip_min_size_px,
+            settings.face_strip_min_blur_score,
+            settings.face_strip_max_yaw_ratio,
+            settings.face_strip_min_eye_span_ratio,
+        )
+
+        if any(f.get("needs_quality_check") for f in faces):
+            def _evaluate_missing_quality() -> list[dict]:
+                src = Path(photo["path"])
+                bgr = None
+                sx = 1.0
+                sy = 1.0
+                if src.exists():
+                    bgr = pil_to_bgr(load_pil_image(src))
+                else:
+                    preview_file = resolved_preview_dir / f"{photo_id}.webp"
+                    if preview_file.exists():
+                        pil_preview = load_pil_image(preview_file)
+                        orig_w = max(1, int(photo.get("width") or 1))
+                        orig_h = max(1, int(photo.get("height") or 1))
+                        pw, ph = pil_preview.size
+                        sx = pw / orig_w
+                        sy = ph / orig_h
+                        bgr = pil_to_bgr(pil_preview)
+
+                pending_items: list[dict] = []
+                scaled_bboxes: list[list[float]] = []
+                for item in faces:
+                    if not item.pop("needs_quality_check", False):
+                        continue
+                    if bgr is None:
+                        continue
+                    bbox = item["bbox"]
+                    pending_items.append(item)
+                    scaled_bboxes.append(
+                        [
+                            float(bbox[0]) * sx,
+                            float(bbox[1]) * sy,
+                            float(bbox[2]) * sx,
+                            float(bbox[3]) * sy,
+                        ]
+                    )
+
+                poses = (
+                    face_engine.detect_pose_map(bgr, scaled_bboxes)
+                    if bgr is not None and scaled_bboxes
+                    else []
+                )
+                pose_by_face_id: dict[int, tuple[float, list[float], tuple[float, float] | None]] = {}
+                for item, sbox, pose in zip(pending_items, scaled_bboxes, poses):
+                    assert bgr is not None
+                    blur_score = compute_face_blur_score(bgr, sbox)
+                    pose_by_face_id[item["face_id"]] = (blur_score, sbox, pose)
+                    if pose is not None:
+                        db.update_face_quality(
+                            item["face_id"], blur_score, pose[0], pose[1]
+                        )
+
+                filtered: list[dict] = []
+                for item in faces:
+                    fid = item["face_id"]
+                    if fid not in pose_by_face_id:
+                        filtered.append(item)
+                        continue
+                    blur_score, _, pose = pose_by_face_id[fid]
+                    if blur_score < settings.face_strip_min_blur_score:
+                        continue
+                    if pose is not None and (
+                        pose[0] > settings.face_strip_max_yaw_ratio
+                        or pose[1] < settings.face_strip_min_eye_span_ratio
+                    ):
+                        continue
+                    filtered.append(item)
+                return filtered
+
+            faces = await asyncio.to_thread(_evaluate_missing_quality)
+        else:
+            for item in faces:
+                item.pop("needs_quality_check", None)
+
+        return {"photo_id": photo_id, "faces": faces}
+
+    @app.get("/api/faces/{face_id}/crop")
+    def get_face_crop(face_id: int):
+        crop_file = resolved_face_crops_dir / f"{face_id}.jpg"
+        if not crop_file.exists():
+            face_rec = db.get_face_with_photo(face_id)
+            if not face_rec:
+                raise HTTPException(status_code=404, detail="Face not found.")
+
+            src = Path(face_rec["path"])
+            bbox = list(face_rec["bbox"])
+            if src.exists():
+                pil_img = load_pil_image(src)
+                save_face_avatar(pil_img, bbox, crop_file, size=320)
+            else:
+                preview_file = resolved_preview_dir / f"{face_rec['photo_id']}.webp"
+                if not preview_file.exists():
+                    raise HTTPException(
+                        status_code=404, detail="Original photo missing on disk."
+                    )
+                pil_preview = load_pil_image(preview_file)
+                orig_w = max(1, int(face_rec["width"]))
+                orig_h = max(1, int(face_rec["height"]))
+                pw, ph = pil_preview.size
+                sx = pw / orig_w
+                sy = ph / orig_h
+                scaled_bbox = [
+                    bbox[0] * sx,
+                    bbox[1] * sy,
+                    bbox[2] * sx,
+                    bbox[3] * sy,
+                ]
+                save_face_avatar(pil_preview, scaled_bbox, crop_file, size=320)
+
+        return FileResponse(
+            crop_file,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
     @app.get("/api/thumbnails/{photo_id}")
     def get_thumbnail(photo_id: int):
         photo = db.get_photo(photo_id)
@@ -899,53 +1055,89 @@ def create_app(
 
     @app.post("/api/people")
     async def create_person(
-        file: UploadFile = File(...),
+        file: UploadFile | None = File(None),
         name: str = Form(...),
         face_index: int = Form(0),
         threshold: float = Form(0.55),
+        face_id: int | None = Form(None),
     ) -> dict:
         clean_name = name.strip()
         if not clean_name:
             raise HTTPException(status_code=400, detail="Person name is required.")
 
         clamped_threshold = max(0.20, min(0.80, float(threshold)))
+        records: list[dict] | None = None
+        matrix = None
+        pil_img = None
+        target_bbox: list[float] | None = None
 
-        raw = await file.read()
-        if not raw:
-            raise HTTPException(status_code=400, detail="Empty image upload.")
+        if face_id is not None:
+            records, matrix = await asyncio.to_thread(db.load_all_face_records)
+            found_idx = next(
+                (i for i, rec in enumerate(records) if rec["face_id"] == face_id),
+                None,
+            )
+            if found_idx is None:
+                raise HTTPException(status_code=404, detail="Face not found.")
+            target_embedding = matrix[found_idx]
+            target_rec = records[found_idx]
+        else:
+            if file is None:
+                raise HTTPException(status_code=400, detail="Reference image is required.")
+            raw = await file.read()
+            if not raw:
+                raise HTTPException(status_code=400, detail="Empty image upload.")
 
-        try:
-            pil_img = await asyncio.to_thread(load_pil_image, raw)
-            bgr = await asyncio.to_thread(pil_to_bgr, pil_img)
-            raw_faces = await asyncio.to_thread(face_engine.extract_faces, bgr)
-            ref_faces = _filter_reference_faces(raw_faces)
-        except Exception as exc:
-            detail_msg = str(exc) or type(exc).__name__
-            raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}") from exc
+            try:
+                pil_img = await asyncio.to_thread(load_pil_image, raw)
+                bgr = await asyncio.to_thread(pil_to_bgr, pil_img)
+                raw_faces = await asyncio.to_thread(face_engine.extract_faces, bgr)
+                ref_faces = _filter_reference_faces(raw_faces)
+            except Exception as exc:
+                detail_msg = str(exc) or type(exc).__name__
+                raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {detail_msg}") from exc
 
-        if not ref_faces:
-            raise HTTPException(status_code=400, detail="No face detected in the image.")
+            if not ref_faces:
+                raise HTTPException(status_code=400, detail="No face detected in the image.")
 
-        idx = max(0, min(face_index, len(ref_faces) - 1))
-        target_face = ref_faces[idx]
+            idx = max(0, min(face_index, len(ref_faces) - 1))
+            target_face = ref_faces[idx]
+            target_embedding = target_face.embedding
+            target_bbox = target_face.bbox
+            target_rec = None
 
         person = await asyncio.to_thread(
             db.create_person,
             clean_name,
-            target_face.embedding,
+            target_embedding,
             None,
             clamped_threshold,
         )
         person_id = person["id"]
 
         avatar_file = resolved_people_dir / f"{person_id}.jpg"
-        await asyncio.to_thread(save_face_avatar, pil_img, target_face.bbox, avatar_file)
-        await asyncio.to_thread(db.update_person_avatar, person_id, str(avatar_file))
+        if face_id is not None and target_rec is not None:
+            crop_file = resolved_face_crops_dir / f"{face_id}.jpg"
+            if crop_file.exists():
+                await asyncio.to_thread(shutil.copyfile, crop_file, avatar_file)
+            else:
+                src = Path(target_rec["path"])
+                if src.exists():
+                    src_img = await asyncio.to_thread(load_pil_image, src)
+                    await asyncio.to_thread(
+                        save_face_avatar, src_img, list(target_rec["bbox"]), avatar_file
+                    )
+        elif pil_img is not None and target_bbox is not None:
+            await asyncio.to_thread(save_face_avatar, pil_img, target_bbox, avatar_file)
+
+        if avatar_file.exists():
+            await asyncio.to_thread(db.update_person_avatar, person_id, str(avatar_file))
 
         # Precompute matches against all currently indexed faces using the person's threshold
-        records, matrix = await asyncio.to_thread(db.load_all_face_records)
+        if records is None or matrix is None:
+            records, matrix = await asyncio.to_thread(db.load_all_face_records)
         if records:
-            sims = face_engine.cosine_similarities(target_face.embedding, matrix)
+            sims = face_engine.cosine_similarities(target_embedding, matrix)
             match_rows = [
                 (person_id, rec["photo_id"], rec["face_id"], float(sim), rec["bbox"])
                 for rec, sim in zip(records, sims.tolist())

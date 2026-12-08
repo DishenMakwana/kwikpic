@@ -239,6 +239,15 @@ class Database:
                     "CREATE INDEX IF NOT EXISTS idx_faces_photo_id ON faces(photo_id)"
                 )
                 conn.execute(
+                    "ALTER TABLE faces ADD COLUMN IF NOT EXISTS blur_score DOUBLE PRECISION"
+                )
+                conn.execute(
+                    "ALTER TABLE faces ADD COLUMN IF NOT EXISTS yaw_ratio DOUBLE PRECISION"
+                )
+                conn.execute(
+                    "ALTER TABLE faces ADD COLUMN IF NOT EXISTS eye_span_ratio DOUBLE PRECISION"
+                )
+                conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_photos_path ON photos(path)"
                 )
                 conn.execute(
@@ -628,17 +637,28 @@ class Database:
                     with conn.cursor() as cur:
                         cur.executemany(
                             """
-                            INSERT INTO faces (photo_id, bbox_json, det_score, embedding)
-                            VALUES (%s, %s, %s, %s)
+                            INSERT INTO faces (
+                                photo_id,
+                                bbox_json,
+                                det_score,
+                                embedding,
+                                blur_score,
+                                yaw_ratio,
+                                eye_span_ratio
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
                             """,
                             [
                                 (
                                     photo_id,
-                                    json.dumps(bbox),
-                                    float(det_score),
-                                    np.asarray(embedding, dtype=np.float32).tobytes(),
+                                    json.dumps(item[0]),
+                                    float(item[1]),
+                                    np.asarray(item[2], dtype=np.float32).tobytes(),
+                                    float(item[3]) if len(item) > 3 and item[3] is not None else None,
+                                    float(item[4]) if len(item) > 4 and item[4] is not None else None,
+                                    float(item[5]) if len(item) > 5 and item[5] is not None else None,
                                 )
-                                for bbox, det_score, embedding in faces
+                                for item in faces
                             ],
                         )
         self.invalidate_face_cache()
@@ -1623,6 +1643,159 @@ class Database:
                 }
             )
         return out
+
+    def update_face_quality(
+        self,
+        face_id: int,
+        blur_score: float,
+        yaw_ratio: float,
+        eye_span_ratio: float,
+    ) -> None:
+        """Persist lazily computed blur and pose quality metrics for a face."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE faces
+                SET blur_score = %s, yaw_ratio = %s, eye_span_ratio = %s
+                WHERE id = %s
+                """,
+                (float(blur_score), float(yaw_ratio), float(eye_span_ratio), face_id),
+            )
+
+    def get_photo_faces_with_people(
+        self,
+        photo_id: int,
+        min_det_score: float = 0.72,
+        min_face_px: int = 64,
+        min_blur_score: float = 4.0,
+        max_yaw_ratio: float = 0.40,
+        min_eye_span_ratio: float = 0.24,
+    ) -> list[dict]:
+        """Return clear detected faces for a photo with best non-group saved person match."""
+        with self._connect() as conn:
+            face_rows = conn.execute(
+                """
+                SELECT
+                    id AS face_id,
+                    photo_id,
+                    bbox_json,
+                    det_score,
+                    blur_score,
+                    yaw_ratio,
+                    eye_span_ratio
+                FROM faces
+                WHERE photo_id = %s
+                ORDER BY id ASC
+                """,
+                (photo_id,),
+            ).fetchall()
+            if not face_rows:
+                return []
+
+            match_rows = conn.execute(
+                """
+                SELECT
+                    m.face_id,
+                    m.similarity,
+                    p.id AS person_id,
+                    p.name AS person_name,
+                    p.default_threshold
+                FROM person_photo_matches m
+                JOIN people p ON p.id = m.person_id
+                WHERE m.photo_id = %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM person_members pm WHERE pm.group_person_id = p.id
+                  )
+                  AND m.similarity >= p.default_threshold
+                ORDER BY m.similarity DESC
+                """,
+                (photo_id,),
+            ).fetchall()
+
+        best_person_by_face: dict[int, dict] = {}
+        for m in match_rows:
+            fid = int(m["face_id"])
+            if fid not in best_person_by_face:
+                best_person_by_face[fid] = {
+                    "id": int(m["person_id"]),
+                    "name": str(m["person_name"]),
+                    "similarity": round(float(m["similarity"]), 4),
+                }
+
+        results: list[dict] = []
+        for r in face_rows:
+            fid = int(r["face_id"])
+            bbox = json.loads(r["bbox_json"])
+            det_score = float(r["det_score"] or 0.0)
+            bw = max(0.0, float(bbox[2]) - float(bbox[0]))
+            bh = max(0.0, float(bbox[3]) - float(bbox[1]))
+            person = best_person_by_face.get(fid)
+
+            if person is None:
+                if det_score < min_det_score or min(bw, bh) < min_face_px:
+                    continue
+                blur_score = r["blur_score"]
+                yaw_ratio = r["yaw_ratio"]
+                eye_span_ratio = r["eye_span_ratio"]
+                if (
+                    blur_score is not None
+                    and yaw_ratio is not None
+                    and eye_span_ratio is not None
+                ):
+                    if (
+                        float(blur_score) < min_blur_score
+                        or float(yaw_ratio) > max_yaw_ratio
+                        or float(eye_span_ratio) < min_eye_span_ratio
+                    ):
+                        continue
+                    needs_quality_check = False
+                else:
+                    needs_quality_check = True
+            else:
+                needs_quality_check = False
+
+            results.append(
+                {
+                    "face_id": fid,
+                    "photo_id": int(r["photo_id"]),
+                    "bbox": bbox,
+                    "det_score": round(det_score, 4),
+                    "person": person,
+                    "needs_quality_check": needs_quality_check,
+                }
+            )
+
+        results.sort(key=lambda item: float(item["bbox"][0]))
+        return results
+
+    def get_face_with_photo(self, face_id: int) -> dict | None:
+        """Fetch a face bbox together with its parent photo path and dimensions."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    f.id AS face_id,
+                    f.photo_id,
+                    f.bbox_json,
+                    p.path,
+                    p.width,
+                    p.height
+                FROM faces f
+                JOIN photos p ON p.id = f.photo_id
+                WHERE f.id = %s
+                """,
+                (face_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "face_id": int(row["face_id"]),
+                "photo_id": int(row["photo_id"]),
+                "bbox": json.loads(row["bbox_json"]),
+                "path": str(row["path"]),
+                "width": int(row["width"]),
+                "height": int(row["height"]),
+            }
 
     def list_photos(
         self,

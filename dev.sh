@@ -33,7 +33,7 @@ fi
 echo "Clearing frontend/.next cache ..."
 rm -rf "$ROOT_DIR/frontend/.next"
 
-echo "Starting Next.js 16.4.6 frontend on http://localhost:${FRONTEND_PORT} ..."
+echo "Starting Next.js 16.5.0 frontend on http://localhost:${FRONTEND_PORT} ..."
 (
   cd "$ROOT_DIR/frontend"
   npm run dev -- --port "$FRONTEND_PORT"

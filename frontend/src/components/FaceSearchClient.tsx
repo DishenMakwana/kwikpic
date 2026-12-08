@@ -32,6 +32,9 @@ function FaceSearchContent({
 
   const sortParam = searchParams.get("sort");
   const orderParam = searchParams.get("order");
+  const faceIdParam = searchParams.get("face_id");
+  const initialFaceId =
+    faceIdParam && /^\d+$/.test(faceIdParam) ? Number(faceIdParam) : null;
   const sortBy: SortField =
     sortParam === "similarity" || sortParam === "date" ? sortParam : "date";
   const sortOrder: SortOrder =
@@ -125,33 +128,44 @@ function FaceSearchContent({
     void refreshStats();
   }, [refreshStats]);
 
-  async function handleSearch(
-    file: File,
-    faceIndices: number[],
-    currentThreshold: number
-  ) {
-    setIsSearching(true);
-    setSearchError(null);
-    try {
-      const res = await searchByFace(file, currentThreshold, faceIndices);
-      setMatches(res.matches);
-      setTotalIndexedFaces(res.total_indexed_faces);
-      setSearchMs(typeof res.search_ms === "number" ? res.search_ms : null);
-      setDetectedFaces(res.reference.faces);
-      setRefDimensions({
-        width: res.reference.width,
-        height: res.reference.height,
-      });
-      setSelectedFaceIndices(
-        res.selected_face_indices ?? [res.selected_face_index]
-      );
-      setHasSearched(true);
-    } catch (err) {
-      setSearchError(err instanceof Error ? err.message : "Face search failed");
-    } finally {
-      setIsSearching(false);
-    }
-  }
+  const handleSearch = useCallback(
+    async (
+      file: File,
+      faceIndices: number[],
+      currentThreshold: number,
+      faceId?: number | null
+    ) => {
+      setIsSearching(true);
+      setSearchError(null);
+      try {
+        const res = await searchByFace(
+          file,
+          currentThreshold,
+          faceIndices,
+          faceId
+        );
+        setMatches(res.matches);
+        setTotalIndexedFaces(res.total_indexed_faces);
+        setSearchMs(typeof res.search_ms === "number" ? res.search_ms : null);
+        setDetectedFaces(res.reference.faces);
+        setRefDimensions({
+          width: res.reference.width,
+          height: res.reference.height,
+        });
+        setSelectedFaceIndices(
+          res.selected_face_indices ?? [res.selected_face_index]
+        );
+        setHasSearched(true);
+      } catch (err) {
+        setSearchError(
+          err instanceof Error ? err.message : "Face search failed"
+        );
+      } finally {
+        setIsSearching(false);
+      }
+    },
+    []
+  );
 
   function handleClearReference() {
     setMatches([]);
@@ -194,6 +208,7 @@ function FaceSearchContent({
             isSearching={isSearching}
             onSearch={handleSearch}
             onClear={handleClearReference}
+            initialFaceId={initialFaceId}
           />
 
           {searchError && (

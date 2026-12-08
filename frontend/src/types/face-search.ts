@@ -163,3 +163,17 @@ export interface FolderTreePreview {
   truncated: boolean;
   tree: FolderTreeNode;
 }
+
+export interface PhotoFacePerson {
+  id: number;
+  name: string;
+  similarity: number;
+}
+
+export interface PhotoFaceItem {
+  face_id: number;
+  photo_id: number;
+  bbox: [number, number, number, number];
+  det_score: number;
+  person: PhotoFacePerson | null;
+}

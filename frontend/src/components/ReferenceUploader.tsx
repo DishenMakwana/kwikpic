@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { CameraCaptureModal } from "@/components/CameraCaptureModal";
-import { convertToBrowserImage, createPerson } from "@/lib/api";
+import { convertToBrowserImage, createPerson, faceCropUrl } from "@/lib/api";
 import { getFaceColor } from "@/lib/face-colors";
 import type { ReferenceUploaderProps } from "@/types/components";
 import type { Person } from "@/types/face-search";
@@ -36,6 +36,7 @@ export function ReferenceUploader({
   isSearching,
   onSearch,
   onClear,
+  initialFaceId = null,
 }: ReferenceUploaderProps): JSX.Element {
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -47,7 +48,50 @@ export function ReferenceUploader({
   const [savedPerson, setSavedPerson] = useState<Person | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [activeFaceId, setActiveFaceId] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const loadedFaceIdRef = useRef<number | null>(null);
+  const onSearchRef = useRef(onSearch);
+  const onSelectFaceIndicesRef = useRef(onSelectFaceIndices);
+  const thresholdRef = useRef(threshold);
+
+  useEffect(() => {
+    onSearchRef.current = onSearch;
+    onSelectFaceIndicesRef.current = onSelectFaceIndices;
+    thresholdRef.current = threshold;
+  }, [onSearch, onSelectFaceIndices, threshold]);
+
+  useEffect(() => {
+    if (!initialFaceId || loadedFaceIdRef.current === initialFaceId) return;
+    let cancelled = false;
+
+    async function loadFaceFromLightbox(faceId: number) {
+      try {
+        const res = await fetch(faceCropUrl(faceId), { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const blob = await res.blob();
+        if (cancelled) return;
+        loadedFaceIdRef.current = faceId;
+        const cropFile = new File([blob], `face_${faceId}.jpg`, {
+          type: "image/jpeg",
+        });
+        setSavedPerson(null);
+        setSaveError(null);
+        setConvertError(null);
+        setActiveFaceId(faceId);
+        setFile(cropFile);
+        onSelectFaceIndicesRef.current([0]);
+        onSearchRef.current(cropFile, [0], thresholdRef.current, faceId);
+      } catch {
+        // ignore fetch errors
+      }
+    }
+
+    void loadFaceFromLightbox(initialFaceId);
+    return () => {
+      cancelled = true;
+    };
+  }, [initialFaceId]);
 
   useEffect(() => {
     if (!file) {
@@ -81,12 +125,15 @@ export function ReferenceUploader({
       }
     }
 
+    setActiveFaceId(null);
     setFile(workingFile);
     onSelectFaceIndices([0]);
     onSearch(workingFile, [0], threshold);
   }
 
   function handleRemovePhoto(): void {
+    loadedFaceIdRef.current = null;
+    setActiveFaceId(null);
     setFile(null);
     setConvertError(null);
     setPersonName("");
@@ -105,7 +152,13 @@ export function ReferenceUploader({
     setSaveError(null);
     try {
       const targetIndex = selectedFaceIndices[0] ?? 0;
-      const created = await createPerson(file, clean, targetIndex, threshold);
+      const created = await createPerson(
+        file,
+        clean,
+        targetIndex,
+        threshold,
+        activeFaceId
+      );
       setSavedPerson(created);
       setPersonName("");
     } catch (err) {
@@ -121,7 +174,7 @@ export function ReferenceUploader({
     const next = [index];
     onSelectFaceIndices(next);
     if (file) {
-      onSearch(file, next, threshold);
+      onSearch(file, next, threshold, activeFaceId);
     }
   }
 
@@ -129,14 +182,14 @@ export function ReferenceUploader({
     const allIndices = detectedFaces.map((f) => f.index);
     onSelectFaceIndices(allIndices);
     if (file) {
-      onSearch(file, allIndices, threshold);
+      onSearch(file, allIndices, threshold, activeFaceId);
     }
   }
 
   function handlePresetClick(val: number) {
     onThresholdChange(val);
     if (file) {
-      onSearch(file, selectedFaceIndices, val);
+      onSearch(file, selectedFaceIndices, val, activeFaceId);
     }
   }
 
@@ -440,7 +493,8 @@ export function ReferenceUploader({
                 type="button"
                 disabled={!file || isSearching}
                 onClick={() =>
-                  file && onSearch(file, selectedFaceIndices, threshold)
+                  file &&
+                  onSearch(file, selectedFaceIndices, threshold, activeFaceId)
                 }
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
               >

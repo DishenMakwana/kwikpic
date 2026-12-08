@@ -5,7 +5,7 @@ export const CACHE_LIMITS = {
   treePreviewMaxSize: 100,
 } as const;
 
-export const ONE_HOUR_MS = 60 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
 
 export const CACHE_TTLS = {
   statsActiveMs: 3_000,
