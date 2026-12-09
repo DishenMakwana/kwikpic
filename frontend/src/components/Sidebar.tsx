@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   ChevronLeft,
+  CloudDownload,
   FolderSync,
   Images,
   LayoutGrid,
@@ -27,6 +28,7 @@ export function Sidebar({
     { href: "/photos", label: "Gallery", icon: Images },
     { href: "/favorites", label: "Favorites", icon: Star },
     { href: "/people", label: "People", icon: Users },
+    { href: "/google-photos", label: "Google Photos", icon: CloudDownload },
     { href: "/library", label: "Photo Library", icon: FolderSync },
   ];
 

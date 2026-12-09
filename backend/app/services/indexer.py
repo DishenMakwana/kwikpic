@@ -38,6 +38,7 @@ class ScanProgress:
     errors: int = 0
     current_file: str | None = None
     message: str | None = None
+    source: str = "local"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -92,6 +93,7 @@ class FolderIndexer:
         folder_path: str,
         force: bool = False,
         concurrency: int | None = None,
+        source: str = "local",
     ) -> ScanProgress:
         target = Path(folder_path).expanduser().resolve()
         if not target.exists() or not target.is_dir():
@@ -106,6 +108,7 @@ class FolderIndexer:
             status="running",
             folder_path=str(target),
             message="Discovering photos...",
+            source=source,
         )
         self._emit()
         self._task = asyncio.create_task(

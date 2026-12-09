@@ -1219,3 +1219,145 @@ def test_photo_faces_strip_filters_quality_and_keeps_saved_people(
     assert [int(f["bbox"][0]) for f in visible] == [120, 480]
     assert visible[0]["person"] is None
     assert visible[1]["person"]["name"] == "Dishen"
+
+
+def test_google_takeout_import_deduplicates_and_merges_json(
+    tmp_path: Path, test_schema: str
+) -> None:
+    import json
+    import shutil
+
+    takeout_dir = tmp_path / "Takeout" / "Google Photos"
+    year_dir = takeout_dir / "Photos from 2024"
+    album_dir = takeout_dir / "Wedding"
+    year_dir.mkdir(parents=True)
+    album_dir.mkdir(parents=True)
+
+    img_year = year_dir / "IMG_001.jpg"
+    _make_png(img_year, (230, 20, 20))
+    # Save duplicate copy in album folder
+    img_album = album_dir / "IMG_001.jpg"
+    shutil.copy2(img_year, img_album)
+
+    sidecar = year_dir / "IMG_001.jpg.supplemental-metadata.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "photoTakenTime": {"timestamp": "1704067200"},
+                "geoData": {"latitude": 23.0225, "longitude": 72.5714, "altitude": 53.0},
+                "favorited": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dest_dir = tmp_path / "imported"
+    thumb_dir = tmp_path / "thumbs"
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=thumb_dir,
+        engine=MockFaceEngine(),
+    )
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/google-takeout/import",
+            json={
+                "source_path": str(takeout_dir),
+                "dest_dir": str(dest_dir),
+                "account_label": "personal_gmail",
+            },
+        )
+        assert res.status_code == 200
+
+        for _ in range(60):
+            st = client.get("/api/google-takeout/status").json()
+            if st["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert st["status"] == "completed"
+        assert st["scanned_files"] == 2
+        assert st["imported_files"] == 1
+        assert st["skipped_duplicates"] == 1
+        assert st["metadata_merged"] == 1
+        assert (dest_dir / "personal_gmail" / "2024" / "01" / "IMG_001.jpg").is_file()
+
+        accounts_res = client.get("/api/google/accounts")
+        assert accounts_res.status_code == 200
+        assert "accounts" in accounts_res.json()
+
+
+def test_person_timeline_folder_filter(tmp_path: Path, test_schema: str) -> None:
+    folder_a = tmp_path / "Wedding"
+    folder_b = tmp_path / "Haldi"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    img_a = folder_a / "a.png"
+    img_b = folder_b / "b.png"
+    _make_png(img_a, (230, 20, 20))
+    _make_png(img_b, (230, 20, 20))
+
+    thumb_dir = tmp_path / "thumbs"
+    app = create_app(
+        db_schema=test_schema,
+        thumb_dir=thumb_dir,
+        engine=MockFaceEngine(),
+    )
+
+    with TestClient(app) as client:
+        for folder in (folder_a, folder_b):
+            client.post("/api/index", json={"folder_path": str(folder)})
+            for _ in range(50):
+                if client.get("/api/stats").json()["scan"]["status"] == "completed":
+                    break
+                time.sleep(0.05)
+
+        stats = client.get("/api/stats").json()
+        folders = {Path(f["folder_path"]).name: f["id"] for f in stats["synced_folders"]}
+
+        with img_a.open("rb") as fh:
+            person = client.post(
+                "/api/people",
+                files={"file": ("ref.png", fh, "image/png")},
+                data={"name": "Dishen", "face_index": "0", "threshold": "0.55"},
+            ).json()
+
+        all_res = client.get(f"/api/people/{person['id']}").json()
+        assert all_res["total"] == 2
+        assert len(all_res["matches"]) == 2
+
+        haldi_res = client.get(
+            f"/api/people/{person['id']}?folder_id={folders['Haldi']}"
+        ).json()
+        assert haldi_res["total"] == 1
+        assert len(haldi_res["matches"]) == 1
+        assert haldi_res["matches"][0]["filename"] == "b.png"
+
+
+def test_save_group_avatar_six_members(tmp_path: Path) -> None:
+    from PIL import Image
+    from app.services.image_loader import save_group_avatar
+
+    colors = [
+        (220, 40, 40),
+        (40, 220, 40),
+        (40, 40, 220),
+        (220, 220, 40),
+        (220, 40, 220),
+        (40, 220, 220),
+    ]
+    paths: list[Path] = []
+    for idx, col in enumerate(colors):
+        p = tmp_path / f"m{idx}.jpg"
+        _make_png(p, col)
+        paths.append(p)
+
+    out = tmp_path / "group6.jpg"
+    save_group_avatar(paths, out, size=320)
+    assert out.is_file()
+    with Image.open(out) as img:
+        assert img.size == (320, 320)
+        # Bottom-right tile (6th member: cyan) should not be dark zinc background
+        r, g, b = img.getpixel((270, 250))
+        assert b > 150 and g > 150

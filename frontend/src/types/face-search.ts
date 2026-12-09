@@ -9,6 +9,7 @@ export interface ScanProgress {
   errors: number;
   current_file: string | null;
   message: string | null;
+  source?: "local" | "google_photos";
 }
 
 export interface SyncedFolder {
@@ -97,9 +98,22 @@ export interface Person {
   updated_at: string;
 }
 
+export interface PersonFolderCount {
+  id: number;
+  folder_path: string;
+  display_name?: string | null;
+  photo_count: number;
+}
+
 export interface PersonTimelineResponse {
   person: Person;
   threshold: number;
+  order?: "asc" | "desc";
+  total?: number;
+  limit?: number;
+  offset?: number;
+  has_more?: boolean;
+  folders?: PersonFolderCount[];
   matches: SearchMatch[];
 }
 
@@ -176,4 +190,43 @@ export interface PhotoFaceItem {
   bbox: [number, number, number, number];
   det_score: number;
   person: PhotoFacePerson | null;
+}
+
+export interface TakeoutImportStatus {
+  status: "idle" | "running" | "completed" | "failed";
+  account_label: string;
+  source_path: string;
+  dest_path: string;
+  scanned_files: number;
+  imported_files: number;
+  skipped_duplicates: number;
+  metadata_merged: number;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface GoogleAccountItem {
+  email: string;
+  connected_at: string | null;
+  synced_count: number;
+}
+
+export interface GoogleAccountsResponse {
+  configured: boolean;
+  default_dest_dir: string;
+  accounts: GoogleAccountItem[];
+}
+
+export interface PickerSyncStatus {
+  status: "idle" | "running" | "completed" | "failed" | "waiting_for_selection";
+  email?: string;
+  total_items?: number;
+  downloaded: number;
+  skipped: number;
+  dest_path?: string;
+  current_file?: string | null;
+  error?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
 }

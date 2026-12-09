@@ -222,14 +222,64 @@ export function PhotoTimelineView({
     return months;
   }, [matches, groupByDate]);
 
+  const laidOutMonths = useMemo(() => {
+    return monthGroups.map((month) => ({
+      ...month,
+      dates: month.dates.map((group) => {
+        const totalNaturalWidth =
+          group.items.reduce((sum, item) => {
+            const rawRatio =
+              item.match.width > 0 && item.match.height > 0
+                ? item.match.width / item.match.height
+                : 1;
+            const ratio = Math.max(0.5, Math.min(rawRatio, 2.2));
+            return sum + ratio * targetHeight;
+          }, 0) +
+          Math.max(0, group.items.length - 1) * GAP_PX;
+
+        const isCompactCluster =
+          groupByDate && totalNaturalWidth < containerWidth * 0.72;
+        const rows = isCompactCluster
+          ? [
+              {
+                height: targetHeight,
+                items: group.items.map((item) => {
+                  const rawRatio =
+                    item.match.width > 0 && item.match.height > 0
+                      ? item.match.width / item.match.height
+                      : 1;
+                  const ratio = Math.max(0.5, Math.min(rawRatio, 2.2));
+                  return {
+                    match: item.match,
+                    globalIndex: item.globalIndex,
+                    width: targetHeight * ratio,
+                  };
+                }),
+              },
+            ]
+          : buildJustifiedRows(group.items, containerWidth, targetHeight);
+
+        return {
+          ...group,
+          isCompactCluster,
+          rows,
+          groupPhotoIds: group.items.map((item) => item.match.photo_id),
+        };
+      }),
+    }));
+  }, [monthGroups, containerWidth, targetHeight, groupByDate]);
+
   const selectionActive = Boolean(
     selectable && selectedIds && selectedIds.size > 0
   );
 
   return (
     <div ref={containerRef} className="space-y-9">
-      {monthGroups.map((month) => (
-        <section key={month.key} className="space-y-4">
+      {laidOutMonths.map((month) => (
+        <section
+          key={month.key}
+          className="space-y-4 [contain-intrinsic-size:auto_360px] [content-visibility:auto]"
+        >
           {groupByDate && month.label && (
             <h2 className="text-[24px] font-normal tracking-tight text-zinc-100">
               {month.label}
@@ -238,42 +288,7 @@ export function PhotoTimelineView({
 
           <div className="flex flex-wrap items-start gap-x-5 gap-y-6">
             {month.dates.map((group) => {
-              const totalNaturalWidth =
-                group.items.reduce((sum, item) => {
-                  const rawRatio =
-                    item.match.width > 0 && item.match.height > 0
-                      ? item.match.width / item.match.height
-                      : 1;
-                  const ratio = Math.max(0.5, Math.min(rawRatio, 2.2));
-                  return sum + ratio * targetHeight;
-                }, 0) +
-                Math.max(0, group.items.length - 1) * GAP_PX;
-
-              const isCompactCluster =
-                groupByDate && totalNaturalWidth < containerWidth * 0.72;
-              const rows = isCompactCluster
-                ? [
-                    {
-                      height: targetHeight,
-                      items: group.items.map((item) => {
-                        const rawRatio =
-                          item.match.width > 0 && item.match.height > 0
-                            ? item.match.width / item.match.height
-                            : 1;
-                        const ratio = Math.max(0.5, Math.min(rawRatio, 2.2));
-                        return {
-                          match: item.match,
-                          globalIndex: item.globalIndex,
-                          width: targetHeight * ratio,
-                        };
-                      }),
-                    },
-                  ]
-                : buildJustifiedRows(group.items, containerWidth, targetHeight);
-
-              const groupPhotoIds = group.items.map(
-                (item) => item.match.photo_id
-              );
+              const { isCompactCluster, rows, groupPhotoIds } = group;
               const allGroupSelected =
                 selectable &&
                 selectedIds &&
@@ -369,7 +384,7 @@ export function PhotoTimelineView({
                                 width: `${width}px`,
                                 height: `${row.height}px`,
                               }}
-                              className={`group relative shrink-0 cursor-pointer overflow-hidden text-left transition-[width,height,padding,background-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] animate-[photoTileIn_260ms_cubic-bezier(0.22,1,0.36,1)] focus:outline-none ${
+                              className={`group relative shrink-0 cursor-pointer overflow-hidden text-left transition-colors duration-150 focus:outline-none ${
                                 isSelected
                                   ? "bg-zinc-900 p-1.5 ring-1 ring-inset ring-[#A8C7FA]/80"
                                   : "bg-zinc-900"
@@ -380,6 +395,7 @@ export function PhotoTimelineView({
                                 src={thumbnailUrl(match.photo_id)}
                                 alt={match.filename}
                                 loading="lazy"
+                                decoding="async"
                                 className={`h-full w-full object-cover transition duration-300 ${
                                   isSelected
                                     ? "rounded-sm"

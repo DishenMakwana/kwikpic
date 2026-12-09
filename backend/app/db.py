@@ -1526,6 +1526,253 @@ class Database:
             grouped[pid].pop("_face_ids", None)
         return [grouped[pid] for pid in ordered_ids]
 
+    def get_person_timeline_page(
+        self,
+        person_id: int,
+        min_similarity: float = 0.40,
+        order: str = "desc",
+        limit: int = 100,
+        offset: int = 0,
+        folder_id: int | None = None,
+    ) -> tuple[list[dict], int, bool]:
+        """Return a SQL-paginated slice of a person's timeline plus total count and has_more."""
+        order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
+        member_ids = self.get_group_member_ids(person_id)
+        folder_clause = " AND p.folder_id = %s" if folder_id is not None else ""
+        folder_params = (int(folder_id),) if folder_id is not None else ()
+
+        with self._connect() as conn:
+            if member_ids:
+                total_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS total FROM (
+                        SELECT m.photo_id
+                        FROM person_photo_matches m
+                        JOIN photos p ON p.id = m.photo_id
+                        WHERE m.person_id = ANY(%s) AND m.similarity >= %s{folder_clause}
+                        GROUP BY m.photo_id
+                        HAVING COUNT(DISTINCT m.person_id) = %s
+                    ) sub
+                    """,
+                    (member_ids, float(min_similarity), *folder_params, len(member_ids)),
+                ).fetchone()
+                total = int(total_row["total"]) if total_row else 0
+                if total == 0 or offset >= total:
+                    return [], total, False
+
+                pid_rows = conn.execute(
+                    f"""
+                    SELECT m.photo_id
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = ANY(%s) AND m.similarity >= %s{folder_clause}
+                    GROUP BY m.photo_id, p.taken_at, p.id
+                    HAVING COUNT(DISTINCT m.person_id) = %s
+                    ORDER BY p.taken_at {order_dir} NULLS LAST, p.id {order_dir}
+                    LIMIT %s OFFSET %s
+                    """,
+                    (
+                        member_ids,
+                        float(min_similarity),
+                        *folder_params,
+                        len(member_ids),
+                        int(limit),
+                        int(offset),
+                    ),
+                ).fetchall()
+                page_ids = [int(r["photo_id"]) for r in pid_rows]
+                if not page_ids:
+                    return [], total, False
+
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        m.photo_id, m.face_id, m.similarity, m.bbox_json,
+                        p.path, p.filename, p.width, p.height, p.taken_at, p.file_size,
+                        p.camera_make, p.camera_model, p.format, p.lens_make, p.lens_model,
+                        p.focal_length, p.focal_length_35mm, p.f_number, p.exposure_time,
+                        p.iso, p.flash, p.white_balance, p.gps_latitude, p.gps_longitude,
+                        p.gps_altitude, p.offset_time, p.software, p.artist, p.copyright,
+                        p.description, p.color_space, p.dpi_x, p.dpi_y, p.orientation, p.is_favorite
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = ANY(%s) AND m.similarity >= %s AND m.photo_id = ANY(%s)
+                    ORDER BY p.taken_at {order_dir} NULLS LAST, p.id {order_dir}, m.similarity DESC
+                    """,
+                    (member_ids, float(min_similarity), page_ids),
+                ).fetchall()
+            else:
+                total_row = conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT m.photo_id) AS total
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = %s AND m.similarity >= %s{folder_clause}
+                    """,
+                    (person_id, float(min_similarity), *folder_params),
+                ).fetchone()
+                total = int(total_row["total"]) if total_row else 0
+                if total == 0 or offset >= total:
+                    return [], total, False
+
+                pid_rows = conn.execute(
+                    f"""
+                    SELECT m.photo_id
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = %s AND m.similarity >= %s{folder_clause}
+                    GROUP BY m.photo_id, p.taken_at, p.id
+                    ORDER BY p.taken_at {order_dir} NULLS LAST, p.id {order_dir}
+                    LIMIT %s OFFSET %s
+                    """,
+                    (person_id, float(min_similarity), *folder_params, int(limit), int(offset)),
+                ).fetchall()
+                page_ids = [int(r["photo_id"]) for r in pid_rows]
+                if not page_ids:
+                    return [], total, False
+
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        m.photo_id, m.face_id, m.similarity, m.bbox_json,
+                        p.path, p.filename, p.width, p.height, p.taken_at, p.file_size,
+                        p.camera_make, p.camera_model, p.format, p.lens_make, p.lens_model,
+                        p.focal_length, p.focal_length_35mm, p.f_number, p.exposure_time,
+                        p.iso, p.flash, p.white_balance, p.gps_latitude, p.gps_longitude,
+                        p.gps_altitude, p.offset_time, p.software, p.artist, p.copyright,
+                        p.description, p.color_space, p.dpi_x, p.dpi_y, p.orientation, p.is_favorite
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    WHERE m.person_id = %s AND m.similarity >= %s AND m.photo_id = ANY(%s)
+                    ORDER BY p.taken_at {order_dir} NULLS LAST, p.id {order_dir}, m.similarity DESC
+                    """,
+                    (person_id, float(min_similarity), page_ids),
+                ).fetchall()
+
+        grouped: dict[int, dict] = {}
+        ordered_ids: list[int] = []
+        for r in rows:
+            pid = int(r["photo_id"])
+            bbox = json.loads(r["bbox_json"])
+            sim = round(float(r["similarity"]), 4)
+            if pid not in grouped:
+                ordered_ids.append(pid)
+                grouped[pid] = {
+                    "photo_id": pid,
+                    "path": str(r["path"]),
+                    "filename": str(r["filename"]),
+                    "width": int(r["width"]),
+                    "height": int(r["height"]),
+                    "taken_at": self._to_iso(r["taken_at"]),
+                    "file_size": int(r["file_size"] or 0),
+                    "camera_make": r["camera_make"],
+                    "camera_model": r["camera_model"],
+                    "format": r["format"],
+                    "lens_make": r["lens_make"],
+                    "lens_model": r["lens_model"],
+                    "focal_length": r["focal_length"],
+                    "focal_length_35mm": r["focal_length_35mm"],
+                    "f_number": r["f_number"],
+                    "exposure_time": r["exposure_time"],
+                    "iso": r["iso"],
+                    "flash": r["flash"],
+                    "white_balance": r["white_balance"],
+                    "gps_latitude": r["gps_latitude"],
+                    "gps_longitude": r["gps_longitude"],
+                    "gps_altitude": r["gps_altitude"],
+                    "offset_time": r["offset_time"],
+                    "software": r["software"],
+                    "artist": r["artist"],
+                    "copyright": r["copyright"],
+                    "description": r["description"],
+                    "color_space": r["color_space"],
+                    "dpi_x": r["dpi_x"],
+                    "dpi_y": r["dpi_y"],
+                    "orientation": r["orientation"],
+                    "is_favorite": bool(r["is_favorite"]),
+                    "bbox": bbox,
+                    "bboxes": [bbox],
+                    "matched_faces": [{"bbox": bbox, "similarity": sim}],
+                    "similarity": sim,
+                    "_face_ids": [int(r["face_id"])],
+                }
+            else:
+                entry = grouped[pid]
+                fid = int(r["face_id"])
+                if fid not in entry["_face_ids"]:
+                    entry["_face_ids"].append(fid)
+                    entry["bboxes"].append(bbox)
+                    entry["matched_faces"].append({"bbox": bbox, "similarity": sim})
+                if sim > entry["similarity"]:
+                    entry["similarity"] = sim
+                    entry["bbox"] = bbox
+
+        for pid in ordered_ids:
+            grouped[pid].pop("_face_ids", None)
+        page_matches = [grouped[pid] for pid in ordered_ids]
+        has_more = (offset + len(page_matches)) < total
+        return page_matches, total, has_more
+
+    def get_person_folder_counts(
+        self,
+        person_id: int,
+        min_similarity: float = 0.40,
+    ) -> list[dict]:
+        """Return folders that contain >= 1 matching photo for this person, with match counts."""
+        member_ids = self.get_group_member_ids(person_id)
+        with self._connect() as conn:
+            if member_ids:
+                rows = conn.execute(
+                    """
+                    WITH matched_photos AS (
+                        SELECT m.photo_id
+                        FROM person_photo_matches m
+                        WHERE m.person_id = ANY(%s) AND m.similarity >= %s
+                        GROUP BY m.photo_id
+                        HAVING COUNT(DISTINCT m.person_id) = %s
+                    )
+                    SELECT
+                        sf.id,
+                        sf.folder_path,
+                        sf.display_name,
+                        COUNT(DISTINCT mp.photo_id) AS photo_count
+                    FROM matched_photos mp
+                    JOIN photos p ON p.id = mp.photo_id
+                    JOIN synced_folders sf ON sf.id = p.folder_id
+                    GROUP BY sf.id, sf.folder_path, sf.display_name
+                    HAVING COUNT(DISTINCT mp.photo_id) > 0
+                    ORDER BY photo_count DESC, sf.id ASC
+                    """,
+                    (member_ids, float(min_similarity), len(member_ids)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        sf.id,
+                        sf.folder_path,
+                        sf.display_name,
+                        COUNT(DISTINCT m.photo_id) AS photo_count
+                    FROM person_photo_matches m
+                    JOIN photos p ON p.id = m.photo_id
+                    JOIN synced_folders sf ON sf.id = p.folder_id
+                    WHERE m.person_id = %s AND m.similarity >= %s
+                    GROUP BY sf.id, sf.folder_path, sf.display_name
+                    HAVING COUNT(DISTINCT m.photo_id) > 0
+                    ORDER BY photo_count DESC, sf.id ASC
+                    """,
+                    (person_id, float(min_similarity)),
+                ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "folder_path": str(r["folder_path"]),
+                "display_name": r["display_name"],
+                "photo_count": int(r["photo_count"]),
+            }
+            for r in rows
+        ]
+
     def get_person_face_hits(
         self,
         person_id: int,

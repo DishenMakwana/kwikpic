@@ -245,7 +245,7 @@ export function PeopleDirectoryClient({
                       <div className="flex h-full w-full flex-col justify-between bg-zinc-900 p-3">
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
-                          src={personAvatarUrl(person.id)}
+                          src={personAvatarUrl(person.id, person.updated_at)}
                           alt={person.name}
                           className="mx-auto h-20 w-20 rounded-full object-cover ring-2 ring-emerald-500/40"
                         />
@@ -291,7 +291,7 @@ export function PeopleDirectoryClient({
                         >
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
-                            src={personAvatarUrl(person.id)}
+                            src={personAvatarUrl(person.id, person.updated_at)}
                             alt={person.name}
                             className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
                           />
@@ -471,7 +471,7 @@ export function PeopleDirectoryClient({
                           >
                             {/* eslint-disable-next-line @next/next/no-img-element */}
                             <img
-                              src={personAvatarUrl(p.id)}
+                              src={personAvatarUrl(p.id, p.updated_at)}
                               alt={p.name}
                               className="h-8 w-8 rounded-full object-cover"
                             />

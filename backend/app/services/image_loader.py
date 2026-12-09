@@ -437,10 +437,10 @@ def save_face_avatar(
 
 
 def save_group_avatar(avatar_paths: list[Path], dest: Path, size: int = 320) -> None:
-    """Create a split/grid square JPEG avatar from 2-4 member avatar images."""
+    """Create a split/grid square JPEG avatar from 2-9 member avatar images."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     imgs: list[Image.Image] = []
-    for p in avatar_paths[:4]:
+    for p in avatar_paths[:9]:
         if p.exists():
             imgs.append(load_pil_image(p))
     if not imgs:
@@ -454,17 +454,24 @@ def save_group_avatar(avatar_paths: list[Path], dest: Path, size: int = 320) -> 
     canvas = Image.new("RGB", (size, size), color=(24, 24, 27))
     gap = 2
     if len(imgs) == 2:
-        half_w = (size - gap) // 2
-        left = ImageOps.fit(imgs[0], (half_w, size), method=Image.Resampling.LANCZOS)
-        right = ImageOps.fit(imgs[1], (size - half_w - gap, size), method=Image.Resampling.LANCZOS)
-        canvas.paste(left, (0, 0))
-        canvas.paste(right, (half_w + gap, 0))
+        cols, rows = 2, 1
+    elif len(imgs) <= 4:
+        cols, rows = 2, 2
+    elif len(imgs) <= 6:
+        cols, rows = 3, 2
     else:
-        cell = (size - gap) // 2
-        positions = [(0, 0), (cell + gap, 0), (0, cell + gap), (cell + gap, cell + gap)]
-        for img, (px, py) in zip(imgs, positions):
-            tile = ImageOps.fit(img, (cell, cell), method=Image.Resampling.LANCZOS)
-            canvas.paste(tile, (px, py))
+        cols, rows = 3, 3
+
+    cell_w = (size - gap * (cols - 1)) // cols
+    cell_h = (size - gap * (rows - 1)) // rows
+    for idx, img in enumerate(imgs[: cols * rows]):
+        r, c = divmod(idx, cols)
+        px = c * (cell_w + gap)
+        py = r * (cell_h + gap)
+        w = size - px if c == cols - 1 else cell_w
+        h = size - py if r == rows - 1 else cell_h
+        tile = ImageOps.fit(img, (w, h), method=Image.Resampling.LANCZOS)
+        canvas.paste(tile, (px, py))
 
     canvas.save(dest, format="JPEG", quality=90, optimize=True)
 

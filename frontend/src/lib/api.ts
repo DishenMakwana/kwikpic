@@ -4,12 +4,15 @@ import type { CachedEntry, CacheInvalidationScope } from "@/types/cache";
 import type {
   AllPhotosResponse,
   FolderTreePreview,
+  GoogleAccountsResponse,
   LibraryStats,
   Person,
   PersonTimelineResponse,
   PhotoFaceItem,
+  PickerSyncStatus,
   ScanProgress,
   SearchResponse,
+  TakeoutImportStatus,
 } from "@/types/face-search";
 
 const memoryCache = new BoundedMap<string, CachedEntry<unknown>>(
@@ -422,11 +425,21 @@ export async function createGroupPerson(
 export async function fetchPersonTimeline(
   personId: number,
   threshold?: number,
-  order: "asc" | "desc" = "desc"
+  order: "asc" | "desc" = "desc",
+  limit = 100,
+  offset = 0,
+  folderId?: number | null
 ): Promise<PersonTimelineResponse> {
-  const params = new URLSearchParams({ order });
+  const params = new URLSearchParams({
+    order,
+    limit: String(limit),
+    offset: String(offset),
+  });
   if (typeof threshold === "number") {
     params.set("threshold", String(threshold));
+  }
+  if (typeof folderId === "number") {
+    params.set("folder_id", String(folderId));
   }
   const res = await fetch(`/api/people/${personId}?${params.toString()}`, {
     cache: "no-store",
@@ -527,12 +540,17 @@ export async function deletePerson(personId: number): Promise<void> {
   invalidateCache("people:", "people");
 }
 
-export function personAvatarUrl(personId: number): string {
-  return `/api/people/${personId}/avatar`;
+export function personAvatarUrl(
+  personId: number,
+  version?: string | null
+): string {
+  return version
+    ? `/api/people/${personId}/avatar?v=${encodeURIComponent(version)}`
+    : `/api/people/${personId}/avatar`;
 }
 
 function photosCacheKey({
-  limit = 200,
+  limit = 100,
   offset = 0,
   order = "desc",
   folderId = null,
@@ -563,7 +581,7 @@ export function getCachedPhotos(
 }
 
 export async function fetchAllPhotos({
-  limit = 200,
+  limit = 100,
   offset = 0,
   order = "desc",
   folderId = null,
@@ -726,5 +744,131 @@ export async function bulkDeletePhotos(photoIds: number[]): Promise<{
     throw new Error(err.detail || "Failed to delete photos");
   }
   invalidateCache(undefined, "all");
+  return res.json();
+}
+
+export async function startTakeoutImport(
+  sourcePath: string,
+  accountLabel: string,
+  destDir?: string
+): Promise<TakeoutImportStatus> {
+  const res = await fetch("/api/google-takeout/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source_path: sourcePath,
+      account_label: accountLabel,
+      dest_dir: destDir || null,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to start Takeout import");
+  }
+  return res.json();
+}
+
+export async function fetchTakeoutStatus(): Promise<TakeoutImportStatus> {
+  const res = await fetch("/api/google-takeout/status", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error("Failed to fetch Takeout import status");
+  }
+  return res.json();
+}
+
+export async function fetchGoogleAccounts(): Promise<GoogleAccountsResponse> {
+  const res = await fetch("/api/google/accounts", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error("Failed to load Google accounts");
+  }
+  return res.json();
+}
+
+export async function startGoogleAuth(
+  redirectUri: string
+): Promise<{ auth_url: string; state: string }> {
+  const res = await fetch("/api/google/auth/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ redirect_uri: redirectUri }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to start Google OAuth");
+  }
+  return res.json();
+}
+
+export async function completeGoogleAuth(
+  code: string,
+  state: string,
+  redirectUri: string
+): Promise<{ email: string; connected_at: string }> {
+  const res = await fetch("/api/google/auth/callback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, state, redirect_uri: redirectUri }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to complete Google OAuth");
+  }
+  return res.json();
+}
+
+export async function disconnectGoogleAccount(email: string): Promise<void> {
+  const res = await fetch(`/api/google/accounts/${encodeURIComponent(email)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to disconnect Google account");
+  }
+}
+
+export async function createGooglePickerSession(email: string): Promise<{
+  session_id: string;
+  picker_uri: string;
+  expire_time?: string;
+}> {
+  const res = await fetch("/api/google/picker/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to create Picker session");
+  }
+  return res.json();
+}
+
+export async function syncGooglePickerSession(
+  email: string,
+  sessionId: string,
+  destDir?: string
+): Promise<PickerSyncStatus> {
+  const res = await fetch("/api/google/picker/sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email,
+      session_id: sessionId,
+      dest_dir: destDir || null,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to sync Picker selection");
+  }
+  invalidateCache(undefined, "all");
+  return res.json();
+}
+
+export async function fetchGooglePickerStatus(): Promise<PickerSyncStatus> {
+  const res = await fetch("/api/google/picker/status", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error("Failed to fetch Google Picker sync status");
+  }
   return res.json();
 }

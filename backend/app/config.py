@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     preview_max_size: int = 2048
     preview_webp_quality: int = 85
     sync_concurrency: int = 5
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_photos_dir: Path = Path.home() / "Documents" / "personal" / "Photos"
     supported_extensions: tuple[str, ...] = (
         ".jpg",
         ".jpeg",

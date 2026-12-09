@@ -33,13 +33,41 @@ from app.services.image_loader import (
     save_group_avatar,
     save_thumbnail,
 )
+from app.services.google_picker import GooglePickerService
 from app.services.indexer import FolderIndexer
+from app.services.takeout_importer import TakeoutImporter
 
 
 class IndexRequest(BaseModel):
     folder_path: str
     force: bool = False
     concurrency: int = Field(default=settings.sync_concurrency, ge=1, le=16)
+
+
+class TakeoutImportRequest(BaseModel):
+    source_path: str
+    dest_dir: str | None = None
+    account_label: str = "google_photos"
+
+
+class GoogleAuthStartRequest(BaseModel):
+    redirect_uri: str
+
+
+class GoogleAuthCallbackRequest(BaseModel):
+    code: str
+    state: str
+    redirect_uri: str
+
+
+class GooglePickerSessionRequest(BaseModel):
+    email: str
+
+
+class GooglePickerSyncRequest(BaseModel):
+    email: str
+    session_id: str
+    dest_dir: str | None = None
 
 
 class FolderRenameRequest(BaseModel):
@@ -105,6 +133,11 @@ def create_app(
         engine=face_engine,
         thumb_dir=resolved_thumb_dir,
         preview_dir=resolved_preview_dir,
+    )
+    takeout_importer = TakeoutImporter(indexer=indexer)
+    google_picker = GooglePickerService(
+        data_dir=resolved_thumb_dir.parent,
+        indexer=indexer,
     )
 
     ref_cache: OrderedDict[str, tuple[int, int, list]] = OrderedDict()
@@ -634,7 +667,7 @@ def create_app(
 
     @app.get("/api/photos")
     def list_all_photos(
-        limit: int = Query(default=200, ge=1, le=1000),
+        limit: int = Query(default=100, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
         order: Literal["asc", "desc"] = Query(default="desc"),
         folder_id: int | None = Query(default=None),
@@ -1185,17 +1218,28 @@ def create_app(
         person_id: int,
         threshold: float | None = None,
         order: str = "desc",
+        limit: int = Query(default=100, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+        folder_id: int | None = Query(default=None),
     ) -> dict:
         normalized_order = "asc" if order.lower() == "asc" else "desc"
         if threshold is not None:
             effective_threshold = float(threshold)
-            person, matches = await asyncio.gather(
+            person, page_result, folders = await asyncio.gather(
                 asyncio.to_thread(db.get_person, person_id, effective_threshold),
                 asyncio.to_thread(
-                    db.get_person_timeline,
+                    db.get_person_timeline_page,
                     person_id,
                     effective_threshold,
                     normalized_order,
+                    limit,
+                    offset,
+                    folder_id,
+                ),
+                asyncio.to_thread(
+                    db.get_person_folder_counts,
+                    person_id,
+                    effective_threshold,
                 ),
             )
             if not person:
@@ -1205,16 +1249,32 @@ def create_app(
             if not person:
                 raise HTTPException(status_code=404, detail="Person not found.")
             effective_threshold = float(person.get("default_threshold", 0.55))
-            matches = await asyncio.to_thread(
-                db.get_person_timeline,
-                person_id,
-                effective_threshold,
-                normalized_order,
+            page_result, folders = await asyncio.gather(
+                asyncio.to_thread(
+                    db.get_person_timeline_page,
+                    person_id,
+                    effective_threshold,
+                    normalized_order,
+                    limit,
+                    offset,
+                    folder_id,
+                ),
+                asyncio.to_thread(
+                    db.get_person_folder_counts,
+                    person_id,
+                    effective_threshold,
+                ),
             )
+        matches, total, has_more = page_result
         return {
             "person": person,
             "threshold": effective_threshold,
             "order": normalized_order,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "folders": folders,
             "matches": matches,
         }
 
@@ -1404,8 +1464,78 @@ def create_app(
         return FileResponse(
             avatar_file,
             media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "public, max-age=0, must-revalidate"},
         )
+
+    @app.post("/api/google-takeout/import")
+    async def start_takeout_import(req: TakeoutImportRequest) -> dict:
+        dest = req.dest_dir or str(settings.google_photos_dir)
+        try:
+            return takeout_importer.start_import(
+                source_path=req.source_path,
+                dest_dir=dest,
+                account_label=req.account_label,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/google-takeout/status")
+    def get_takeout_import_status() -> dict:
+        return takeout_importer.get_status()
+
+    @app.get("/api/google/accounts")
+    def list_google_accounts() -> dict:
+        return {
+            "configured": google_picker.is_configured(),
+            "default_dest_dir": str(settings.google_photos_dir),
+            "accounts": google_picker.list_accounts(),
+        }
+
+    @app.post("/api/google/auth/start")
+    def start_google_auth(req: GoogleAuthStartRequest) -> dict:
+        try:
+            return google_picker.create_auth_url(req.redirect_uri)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/google/auth/callback")
+    def finish_google_auth(req: GoogleAuthCallbackRequest) -> dict:
+        try:
+            return google_picker.exchange_code(req.code, req.state, req.redirect_uri)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/google/accounts/{email}")
+    def disconnect_google_account(email: str) -> dict:
+        removed = google_picker.remove_account(email)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Google account not found.")
+        return {"status": "removed", "email": email}
+
+    @app.post("/api/google/picker/session")
+    def create_google_picker_session(req: GooglePickerSessionRequest) -> dict:
+        try:
+            return google_picker.create_picker_session(req.email)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/google/picker/sync")
+    async def sync_google_picker_session(req: GooglePickerSyncRequest) -> dict:
+        dest = req.dest_dir or str(settings.google_photos_dir)
+        try:
+            return google_picker.start_picker_sync(req.email, req.session_id, dest)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/google/picker/status")
+    def get_google_picker_status() -> dict:
+        return google_picker.get_sync_status()
 
     return app
 

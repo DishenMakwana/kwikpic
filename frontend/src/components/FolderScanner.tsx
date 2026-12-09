@@ -135,7 +135,7 @@ export function FolderScanner({
   const lastPhotoCountRef = useRef<number | undefined>(stats?.photo_count);
 
   useEffect(() => {
-    if (stats?.scan) {
+    if (stats?.scan && stats.scan.source !== "google_photos") {
       setProgress(stats.scan);
     }
     if (
@@ -377,6 +377,7 @@ export function FolderScanner({
     es.onmessage = (event) => {
       try {
         const data: ScanProgress = JSON.parse(event.data);
+        if (data.source === "google_photos") return;
         setProgress(data);
         if (data.status === "completed" || data.status === "cancelled") {
           onScanComplete();
@@ -394,6 +395,7 @@ export function FolderScanner({
     const timer = setInterval(async () => {
       try {
         const fresh = await fetchStats();
+        if (fresh.scan.source === "google_photos") return;
         setProgress(fresh.scan);
         if (
           fresh.scan.status === "completed" ||
@@ -919,7 +921,10 @@ export function FolderScanner({
                             </div>
                           ) : (
                             <div className="flex min-w-0 flex-1 items-start gap-1.5">
-                              <h3 className="break-words text-sm font-semibold leading-snug text-zinc-100">
+                              <h3
+                                title={displayName}
+                                className="min-w-0 break-all text-sm font-semibold leading-snug text-zinc-100"
+                              >
                                 {displayName}
                               </h3>
                               <button

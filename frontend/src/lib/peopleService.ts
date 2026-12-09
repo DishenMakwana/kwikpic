@@ -71,9 +71,16 @@ export const getPersonTimelineData = cache(
     personId: number,
     threshold?: number,
     order: "asc" | "desc" = "desc",
-    options: CacheFetchOptions = {}
+    options: CacheFetchOptions & {
+      limit?: number;
+      offset?: number;
+      folderId?: number | null;
+    } = {}
   ): Promise<PersonTimelineResponse> => {
-    const key = `person_${personId}_${threshold ?? "default"}_${order}`;
+    const limit = options.limit ?? 100;
+    const offset = options.offset ?? 0;
+    const folderId = options.folderId ?? null;
+    const key = `person_${personId}_${threshold ?? "default"}_${order}_${limit}_${offset}_${folderId ?? "all"}`;
     const ttlMs = options.ttlMs ?? CACHE_TTLS.personTimelineMs;
 
     if (!options.bypassCache) {
@@ -89,7 +96,14 @@ export const getPersonTimelineData = cache(
     }
 
     const computePromise = (async () => {
-      const params = new URLSearchParams({ order });
+      const params = new URLSearchParams({
+        order,
+        limit: String(limit),
+        offset: String(offset),
+      });
+      if (typeof folderId === "number") {
+        params.set("folder_id", String(folderId));
+      }
       if (typeof threshold === "number") {
         params.set("threshold", String(threshold));
       }

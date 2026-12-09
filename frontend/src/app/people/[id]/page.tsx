@@ -15,11 +15,15 @@ export default async function PersonTimelinePage({
   const [{ id }, sp] = await Promise.all([params, searchParams]);
   const personId = Number(id);
   const order = sp.order === "asc" ? "asc" : "desc";
+  const rawFolder = typeof sp.folder === "string" ? sp.folder : "";
+  const folderId = /^\d+$/.test(rawFolder) ? Number(rawFolder) : null;
 
   const [initialStats, initialTimeline] = await Promise.all([
     getLibraryStats().catch(() => null),
     Number.isFinite(personId)
-      ? getPersonTimelineData(personId, undefined, order).catch(() => null)
+      ? getPersonTimelineData(personId, undefined, order, { folderId }).catch(
+          () => null
+        )
       : Promise.resolve(null),
   ]);
 
