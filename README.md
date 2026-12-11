@@ -19,11 +19,15 @@ Index your local photo folders (`.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.hei
   - **Gallery** (`/photos`): Browse all synced database photos in a Google Photos-style justified timeline grouped by date, defaulting to newest-first (`desc`) with `Newest ↓ / Oldest ↑` sorting, a searchable custom folder filter dropdown, and infinite scroll pagination.
   - **Timeline** (default search view): Date-grouped edge-to-edge justified rows (`ResizeObserver` + `requestAnimationFrame` with smooth tile transitions) with year-aware headings, hover match percentages in the top-right corner, face bounding-box overlays, and `Date` / `Similarity` sorting synced to URL params.
   - **Masonry** & **Grid** layouts with `Face Boxes` visibility toggle.
-  - **People & Faces** (`/people` and `/people/[id]`): 5-column saved face-avatar grid, pin-to-top (`is_pinned`), inline rename, styled delete confirmation, **Couple / Group** creation, per-person saved similarity threshold (default `0.55` Strict), **Add Reference** (multi-photo embedding averaging), **Re-run Matching**, **Face Boxes** toggle (hidden by default), and `ASC`/`DESC` date sorting.
+  - **People & Faces** (`/people` and `/people/[id]`): Saved face-avatar grid, pin-to-top (`is_pinned`), inline rename, styled delete confirmation, **Couple / Group** creation (with `2×1`, `2×2`, `3×2`, and `3×3` grid avatars up to 9 members), SQL-paginated timelines (`100`/page + infinite scroll), searchable **All Folders** dropdown (showing only folders with matching photos), per-person saved similarity threshold (default `0.55` Strict), **Add Reference** (multi-photo embedding averaging), **Re-run Matching**, **Face Boxes** toggle, and `ASC`/`DESC` date sorting.
+- **Google Photos Multi-Account Sync** (`/google-photos`)
+  - **Google Picker API** (default): Connect multiple Google accounts via OAuth (`photospicker.mediaitems.readonly`), pick albums/photos, download originals in parallel with live progress + `mediaItem.id` deduplication, and auto-index faces in the background (isolated from Sync Local Folder).
+  - **Google Takeout Importer**: Import `.zip` archives or extracted Takeout folders per account, merge `.json` / `.supplemental-metadata.json` timestamps & GPS into EXIF, deduplicate album copies via SHA-256, organize into `YYYY/MM`, and auto-index.
 - **Browser Camera Capture, Upload & RAW/HEIC Conversion**
   - Upload a portrait (drag-and-drop or browse) or capture directly from your browser camera (`getUserMedia` with mirror toggle and multi-camera switching).
   - Automatically converts `.dng` (via macOS `sips`) and `.heic`/`.heif` uploads into browser-viewable JPEGs (`POST /api/preview`) and downscales oversized uploads (`> 4 MB`) client-side before searching.
-- **Rich Lightbox & macOS Integration**
+- **Rich Lightbox, Apple-Style Face Strip & macOS Integration**
+  - Bottom-right horizontal face strip showing saved people first (clicking opens `/people/{id}`) and high-quality unregistered faces (`det_score >= 0.72`, `size >= 64px`, blur & frontal pose checks with lazy Postgres caching; clicking opens `/?face_id=...` to search & save using the stored 512-D embedding).
   - Smooth zoom & cursor-centered pan (`100%–400%`), keyboard navigation, EXIF camera/lens/exposure details, clickable GPS coordinates (Google Maps), Copy Path, Download (auto-converts HEIC/DNG to JPEG), and **Open in Finder**.
 - **Incremental Parallel Folder Sync**
   - Recursively scans all nested subfolders, supports configurable concurrency, live Server-Sent Events (SSE) progress bar, cancellation support, automatic stale-photo pruning, auto-extracted folder display names, and `Last Synced` timestamps.
@@ -34,7 +38,7 @@ Index your local photo folders (`.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.hei
 
 | Layer | Technology |
 | :--- | :--- |
-| **Frontend** | Next.js `16.4.6` (App Router, Webpack), React `19`, TypeScript `5`, Tailwind CSS `4`, Framer Motion, Lucide React |
+| **Frontend** | Next.js `16.5.0` (App Router, Turbopack), React `19`, TypeScript `5`, Tailwind CSS `4`, Framer Motion, Lucide React |
 | **Backend** | Python `3.12`, FastAPI, Uvicorn, InsightFace (`antelopev2`), ONNX Runtime (`CoreMLExecutionProvider`), Pillow + `pillow-heif`, NumPy |
 | **Database** | PostgreSQL (`psycopg` + `psycopg_pool`) with `TIMESTAMPTZ` dates and covering indexes |
 | **Tooling** | `uv`, `pytest`, ESLint (`eslint-config-next`), Prettier |
@@ -66,6 +70,9 @@ Edit `backend/.env` with your PostgreSQL credentials:
 ```env
 DATABASE_URL=postgresql://postgres:your_password@127.0.0.1:5432/postgres?schema=kwikpic
 DB_SCHEMA=kwikpic
+# Optional: Google Photos Picker API OAuth credentials (redirect URI: http://localhost:3002/google-photos)
+# KWIKPIC_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+# KWIKPIC_GOOGLE_CLIENT_SECRET=your-client-secret
 ```
 
 > **Note:** On first startup, the backend automatically creates the `kwikpic` schema, tables (`synced_folders`, `photos`, `faces`, `people`, `person_references`, `person_photo_matches`, `person_members`), and indexes, and downloads the InsightFace `antelopev2` model pack into `~/.insightface/models/`.
@@ -118,9 +125,11 @@ kwikpic/
 │   │   ├── db.py                 # PostgreSQL pool, schema, queries, RAM face cache
 │   │   ├── main.py               # FastAPI routes (index, search, people, media)
 │   │   └── services/
-│   │       ├── face_engine.py    # InsightFace + CoreML + 2x2 tiled detection + NMS
+│   │       ├── face_engine.py    # InsightFace + CoreML + 2x2 tiled detection + NMS + pose/blur checks
+│   │       ├── google_picker.py  # Multi-account Google OAuth + Photos Picker API sync
 │   │       ├── image_loader.py   # EXIF/GPS extraction, HEIC/DNG (sips) support, thumbnails, avatars
-│   │       └── indexer.py        # Parallel folder scanner + SSE + incremental precompute
+│   │       ├── indexer.py        # Parallel folder scanner + SSE + incremental precompute
+│   │       └── takeout_importer.py # Google Takeout zip/folder importer + JSON EXIF merge + SHA-256 dedup
 │   └── tests/
 │       └── test_api.py           # Pytest suite (temp Postgres schemas + mock engines)
 └── frontend/
@@ -129,10 +138,10 @@ kwikpic/
     ├── eslint.config.mjs         # ESLint config (next/core-web-vitals + typescript)
     ├── next.config.ts            # Proxies /api/* to FastAPI backend (100MB limit)
     └── src/
-        ├── app/                  # Routes: /, /photos, /library, /people, /people/[id]
-        ├── components/           # UI components (ReferenceUploader, PhotoTimelineView, etc.)
-        ├── lib/                  # API client & face bounding-box color palette
-        └── types/                # Centralized TypeScript interfaces (components.ts, face-search.ts)
+        ├── app/                  # Routes: /, /photos, /favorites, /google-photos, /library, /people, /people/[id]
+        ├── components/           # UI components (ReferenceUploader, PhotoTimelineView, GooglePhotosSyncCard, etc.)
+        ├── lib/                  # API client, cached SSR services & face bounding-box color palette
+        └── types/                # Centralized TypeScript interfaces (components.ts, face-search.ts, cache.ts)
 ```
 
 ---
@@ -148,13 +157,17 @@ kwikpic/
 | `GET` | `/api/index/events` | SSE stream of live indexing progress |
 | `GET` | `/api/photos` | Paginated list of all synced photos (`limit`, `offset`, `order`, `folder_id`) |
 | `POST` | `/api/preview` | Convert `.dng` / `.heic` / `.heif` upload into a browser-compatible JPEG |
-| `POST` | `/api/search` | Hybrid face search (`file`, `threshold`, `face_indices`) |
-| `GET` / `POST` | `/api/people` | List saved people or save a new person with their bound `threshold` |
+| `POST` | `/api/search` | Hybrid face search (`file` or `face_id`, `threshold`, `face_indices`) |
+| `GET` / `POST` | `/api/people` | List saved people or save a new person (`file` or `face_id`, `threshold`) |
 | `POST` | `/api/people/group` | Create a couple/group item from 2+ saved people |
-| `GET` / `PATCH` / `DELETE` | `/api/people/{id}` | Get precomputed timeline (`threshold`, `order`), rename/pin/update threshold, or delete |
+| `GET` / `PATCH` / `DELETE` | `/api/people/{id}` | Get paginated precomputed timeline (`threshold`, `order`, `limit`, `offset`, `folder_id`), rename/pin/update threshold, or delete |
 | `POST` | `/api/people/{id}/references` | Add an extra reference photo, average embeddings, and recompute matches |
 | `POST` | `/api/people/{id}/recompute` | Save threshold and re-run matching across all indexed faces |
-| `GET` | `/api/people/{id}/avatar` | Serve cropped JPEG avatar |
+| `GET` | `/api/people/{id}/avatar` | Serve cropped JPEG / grid avatar (`must-revalidate`) |
+| `GET` | `/api/photos/{id}/faces` | Get quality-filtered faces + matched person names for a photo |
+| `GET` | `/api/faces/{id}/crop` | Serve (or lazily generate) `320px` face crop JPEG (`1h` cache) |
+| `POST` / `GET` | `/api/google-takeout/import` · `/status` | Import Google Takeout zip/folder with JSON EXIF merge & live status |
+| `GET` / `POST` / `DELETE` | `/api/google/*` | Multi-account Google OAuth & Photos Picker API session/sync |
 | `PATCH` / `DELETE` | `/api/folders/{id}` | Rename display label or delete synced folder records from DB |
 | `GET` | `/api/thumbnails/{id}` | Serve (or lazily generate) `480px` JPEG thumbnail |
 | `GET` | `/api/images/{id}` | Serve full-resolution image (HEIC/DNG converted to JPEG) |
