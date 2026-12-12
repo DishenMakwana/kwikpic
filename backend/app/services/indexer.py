@@ -10,6 +10,7 @@ import numpy as np
 
 from app.config import settings
 from app.db import Database
+from app.services.clip_engine import ClipEngine
 from app.services.face_engine import (
     FaceEngine,
     compute_face_blur_score,
@@ -53,9 +54,11 @@ class FolderIndexer:
         engine: FaceEngine,
         thumb_dir: Path,
         preview_dir: Path | None = None,
+        clip_engine: ClipEngine | None = None,
     ) -> None:
         self.db = db
         self.engine = engine
+        self.clip_engine = clip_engine
         self.thumb_dir = thumb_dir
         self.preview_dir = preview_dir or (thumb_dir.parent / "previews")
         self.progress = ScanProgress()
@@ -329,6 +332,22 @@ class FolderIndexer:
                     await asyncio.to_thread(
                         self._precompute_people_matches_for_photos, photo_ids
                     )
+                    if self.clip_engine is not None and self.clip_engine.is_available_locally:
+                        def _embed_clip_batch() -> None:
+                            for pid, item in zip(photo_ids, valid_items):
+                                try:
+                                    vec = self.clip_engine.encode_image(item["pil_img"])
+                                    self.db.upsert_photo_embedding(
+                                        pid,
+                                        vec,
+                                        self.clip_engine.model_id,
+                                        invalidate_cache=False,
+                                    )
+                                except Exception:
+                                    pass
+                            self.db.invalidate_clip_cache()
+
+                        await asyncio.to_thread(_embed_clip_batch)
                     await asyncio.gather(
                         *(
                             asyncio.to_thread(

@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     google_client_secret: str = ""
     google_photos_dir: Path = Path.home() / "Documents" / "personal" / "Photos"
+    clip_model_id: str = "Xenova/clip-vit-base-patch32"
+    clip_default_threshold: float = 0.18
     supported_extensions: tuple[str, ...] = (
         ".jpg",
         ".jpeg",
@@ -61,6 +63,10 @@ class Settings(BaseSettings):
     @property
     def preview_dir(self) -> Path:
         return self.data_dir / "previews"
+
+    @property
+    def models_dir(self) -> Path:
+        return self.data_dir / "models"
 
 
 settings = Settings()
