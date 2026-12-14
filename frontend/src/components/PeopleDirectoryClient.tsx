@@ -3,13 +3,30 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
-import { Check, Pencil, Pin, Plus, Trash2, Users, X } from "lucide-react";
+import {
+  Check,
+  Loader2,
+  Pencil,
+  Pin,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from "lucide-react";
 import { ConfirmDeleteModal } from "@/components/ConfirmDeleteModal";
 import { PageTransition } from "@/components/PageTransition";
 import { Sidebar } from "@/components/Sidebar";
 import {
   createGroupPerson,
+  createPerson,
   deletePerson,
+  dismissFaceCluster,
+  faceCropUrl,
+  fetchFaceClusters,
   fetchPeople,
   fetchStats,
   getCachedPeople,
@@ -19,7 +36,11 @@ import {
   togglePersonPin,
 } from "@/lib/api";
 import type { PeopleDirectoryClientProps } from "@/types/components";
-import type { LibraryStats, Person } from "@/types/face-search";
+import type {
+  FaceClusterItem,
+  LibraryStats,
+  Person,
+} from "@/types/face-search";
 
 export function PeopleDirectoryClient({
   initialStats = null,
@@ -39,6 +60,13 @@ export function PeopleDirectoryClient({
   const [groupName, setGroupName] = useState("");
   const [selectedMemberIds, setSelectedMemberIds] = useState<number[]>([]);
   const [creatingGroup, setCreatingGroup] = useState(false);
+
+  const [clusters, setClusters] = useState<FaceClusterItem[]>([]);
+  const [totalClusters, setTotalClusters] = useState(0);
+  const [clustersLoading, setClustersLoading] = useState(true);
+  const [minClusterPhotos, setMinClusterPhotos] = useState(5);
+  const [clusterNames, setClusterNames] = useState<Record<string, string>>({});
+  const [savingClusterId, setSavingClusterId] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     const cachedStats = getCachedStats();
@@ -68,6 +96,68 @@ export function PeopleDirectoryClient({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const loadClusters = useCallback(
+    async (refresh = false) => {
+      setClustersLoading(true);
+      try {
+        const res = await fetchFaceClusters({
+          minPhotos: minClusterPhotos,
+          limit: 20,
+          offset: 0,
+          refresh,
+        });
+        setClusters(res.clusters);
+        setTotalClusters(res.total_clusters);
+      } catch {
+        // Non-blocking: saved people still render if clustering fails
+      } finally {
+        setClustersLoading(false);
+      }
+    },
+    [minClusterPhotos]
+  );
+
+  useEffect(() => {
+    void loadClusters(false);
+  }, [loadClusters]);
+
+  async function handleSaveCluster(cluster: FaceClusterItem) {
+    const name = (clusterNames[cluster.cluster_id] ?? "").trim();
+    if (!name || savingClusterId) return;
+    setSavingClusterId(cluster.cluster_id);
+    setError(null);
+    try {
+      const created = await createPerson(
+        null,
+        name,
+        0,
+        0.55,
+        cluster.rep_face_id
+      );
+      setPeople((prev) => [created, ...prev]);
+      setClusters((prev) =>
+        prev.filter((c) => c.cluster_id !== cluster.cluster_id)
+      );
+      setTotalClusters((t) => Math.max(0, t - 1));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save person");
+    } finally {
+      setSavingClusterId(null);
+    }
+  }
+
+  async function handleDismissCluster(cluster: FaceClusterItem) {
+    setClusters((prev) =>
+      prev.filter((c) => c.cluster_id !== cluster.cluster_id)
+    );
+    setTotalClusters((t) => Math.max(0, t - 1));
+    try {
+      await dismissFaceCluster(cluster.face_ids);
+    } catch {
+      void loadClusters(true);
+    }
+  }
 
   async function handleRename(personId: number) {
     const clean = draftName.trim();
@@ -363,6 +453,168 @@ export function PeopleDirectoryClient({
               })}
             </div>
           )}
+
+          {/* Discover / Suggested People Section */}
+          <section className="mt-8 rounded-2xl border border-white/[0.08] bg-zinc-900/40 p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3.5">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                  <Sparkles className="h-4 w-4 text-emerald-400" />
+                  Suggested People
+                  {!clustersLoading && (
+                    <span className="rounded-full border border-emerald-800/70 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                      {totalClusters} discovered
+                    </span>
+                  )}
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Auto-grouped unnamed faces from your library — name &amp; save in 1 click
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-zinc-950/80 p-0.5 text-xs">
+                  {[3, 5, 10].map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setMinClusterPhotos(val)}
+                      className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                        minClusterPhotos === val
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {val}+ photos
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={clustersLoading}
+                  onClick={() => void loadClusters(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-950/80 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${clustersLoading ? "animate-spin" : ""}`}
+                  />
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            {clustersLoading ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                {[0, 1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-52 animate-pulse rounded-2xl border border-white/[0.06] bg-zinc-950/50"
+                  />
+                ))}
+              </div>
+            ) : clusters.length === 0 ? (
+              <p className="py-6 text-center text-xs text-zinc-500">
+                No unnamed face clusters with {minClusterPhotos}+ photos found.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                {clusters.map((cluster) => {
+                  const draft = clusterNames[cluster.cluster_id] ?? "";
+                  const isSaving = savingClusterId === cluster.cluster_id;
+                  return (
+                    <div
+                      key={cluster.cluster_id}
+                      className="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-zinc-950/60 p-3.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-3">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={faceCropUrl(cluster.rep_face_id)}
+                            alt="Suggested person"
+                            className="h-14 w-14 rounded-full border border-white/15 object-cover"
+                          />
+                          <div>
+                            <p className="text-xs font-semibold text-zinc-100">
+                              {cluster.photo_count.toLocaleString()} photos
+                            </p>
+                            <p className="text-[11px] text-zinc-500">
+                              {cluster.face_count} clear faces
+                            </p>
+                            <Link
+                              href={`/?face_id=${cluster.rep_face_id}`}
+                              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 hover:text-emerald-300"
+                            >
+                              <Search className="h-3 w-3" />
+                              Preview matches
+                            </Link>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleDismissCluster(cluster)}
+                          title="Dismiss suggestion"
+                          aria-label="Dismiss suggestion"
+                          className="rounded-lg p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {cluster.sample_face_ids.length > 1 && (
+                        <div className="mt-3 grid grid-cols-6 gap-1.5">
+                          {cluster.sample_face_ids.slice(1, 7).map((fid) => (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              key={fid}
+                              src={faceCropUrl(fid)}
+                              alt="Sample face"
+                              className="aspect-square w-full rounded-lg border border-white/[0.08] object-cover"
+                            />
+                          ))}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveCluster(cluster);
+                        }}
+                        className="mt-3 flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={draft}
+                          onChange={(e) =>
+                            setClusterNames((prev) => ({
+                              ...prev,
+                              [cluster.cluster_id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Enter name..."
+                          className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-zinc-900/90 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!draft.trim() || isSaving}
+                          className="inline-flex items-center gap-1 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {isSaving ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <UserPlus className="h-3.5 w-3.5" />
+                          )}
+                          Save
+                        </button>
+                      </form>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </PageTransition>
       </main>
 
