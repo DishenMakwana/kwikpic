@@ -1,6 +1,7 @@
 import io
 import math
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -357,7 +358,7 @@ def load_pil_image(source: Path | bytes) -> Image.Image:
         isinstance(source, (bytes, bytearray)) and _looks_like_dng_bytes(bytes(source))
     )
 
-    if is_dng:
+    if is_dng and sys.platform == "darwin":
         img = _decode_dng_with_sips(source)
         img_format = "DNG"
     elif isinstance(source, (bytes, bytearray)):
