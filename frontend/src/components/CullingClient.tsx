@@ -34,11 +34,15 @@ import { Sidebar } from "@/components/Sidebar";
 import { useRangeSelect } from "@/hooks/useRangeSelect";
 import {
   bulkDeletePhotos,
-  fetchCullingGroups,
   fetchStats,
   rescanCullingGroups,
   thumbnailUrl,
 } from "@/lib/api";
+import {
+  getCachedCullingGroups,
+  getCullingGroups,
+  invalidateCullingCache,
+} from "@/lib/cullingService";
 import { toast } from "@/lib/toast";
 import type { CullingClientProps } from "@/types/components";
 import type {
@@ -68,6 +72,7 @@ function getFolderLabel(folder: SyncedFolder): string {
 
 export function CullingClient({
   initialStats = null,
+  initialGroupsData = null,
 }: CullingClientProps): JSX.Element {
   const searchParams = useSearchParams();
   const modeParam = searchParams.get("mode");
@@ -115,12 +120,32 @@ export function CullingClient({
     window.history.replaceState(null, "", url.toString());
   }, [mode, sortOrder, sortBy, minSimilarity, selectedFolderId]);
 
-  const [groups, setGroups] = useState<CullingGroup[]>([]);
-  const [totalGroups, setTotalGroups] = useState(0);
-  const [totalRedundant, setTotalRedundant] = useState(0);
-  const [reclaimableBytes, setReclaimableBytes] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const cachedInitial =
+    initialGroupsData ??
+    getCachedCullingGroups({
+      folderId: selectedFolderId,
+      mode,
+      minSimilarity,
+      order: sortOrder,
+      sort: sortBy,
+      limit: PAGE_SIZE,
+      offset: 0,
+    });
+
+  const [groups, setGroups] = useState<CullingGroup[]>(
+    cachedInitial?.groups ?? []
+  );
+  const [totalGroups, setTotalGroups] = useState(
+    cachedInitial?.total_groups ?? 0
+  );
+  const [totalRedundant, setTotalRedundant] = useState(
+    cachedInitial?.total_redundant_photos ?? 0
+  );
+  const [reclaimableBytes, setReclaimableBytes] = useState(
+    cachedInitial?.reclaimable_bytes ?? 0
+  );
+  const [hasMore, setHasMore] = useState(cachedInitial?.has_more ?? false);
+  const [loading, setLoading] = useState(!cachedInitial);
   const [rescanning, setRescanning] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -138,21 +163,32 @@ export function CullingClient({
   const loadingMoreRef = useRef(false);
 
   const loadInitial = useCallback(async () => {
-    setLoading(true);
+    const query = {
+      folderId: selectedFolderId,
+      mode,
+      minSimilarity,
+      order: sortOrder,
+      sort: sortBy,
+      limit: PAGE_SIZE,
+      offset: 0,
+    };
+    const cached = getCachedCullingGroups(query);
+    if (cached) {
+      setGroups(cached.groups);
+      setTotalGroups(cached.total_groups);
+      setTotalRedundant(cached.total_redundant_photos);
+      setReclaimableBytes(cached.reclaimable_bytes);
+      setHasMore(cached.has_more);
+      setLoading(false);
+    } else if (!initialGroupsData) {
+      setLoading(true);
+    }
     setError(null);
     setSelectedIds(new Set());
     try {
       const [statsRes, cullRes] = await Promise.all([
         fetchStats().catch(() => null),
-        fetchCullingGroups({
-          folderId: selectedFolderId,
-          mode,
-          minSimilarity,
-          order: sortOrder,
-          sort: sortBy,
-          limit: PAGE_SIZE,
-          offset: 0,
-        }),
+        getCullingGroups(query),
       ]);
       if (statsRes) setStats(statsRes);
       setGroups(cullRes.groups);
@@ -167,7 +203,15 @@ export function CullingClient({
     } finally {
       setLoading(false);
     }
-  }, [selectedFolderId, mode, minSimilarity, sortOrder, sortBy, setStats]);
+  }, [
+    selectedFolderId,
+    mode,
+    minSimilarity,
+    sortOrder,
+    sortBy,
+    initialGroupsData,
+    setStats,
+  ]);
 
   useEffect(() => {
     void loadInitial();
@@ -192,6 +236,7 @@ export function CullingClient({
         }),
       ]);
       if (statsRes) setStats(statsRes);
+      invalidateCullingCache();
       setGroups(res.groups);
       setTotalGroups(res.total_groups);
       setTotalRedundant(res.total_redundant_photos);
@@ -216,7 +261,7 @@ export function CullingClient({
     loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
-      const res = await fetchCullingGroups({
+      const res = await getCullingGroups({
         folderId: selectedFolderId,
         mode,
         minSimilarity,
