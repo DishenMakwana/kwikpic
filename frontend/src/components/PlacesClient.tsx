@@ -56,6 +56,7 @@ function getFolderLabel(folder: SyncedFolder): string {
 export function PlacesClient({
   initialStats = null,
   initialPeople = null,
+  initialPoints = null,
 }: PlacesClientProps): JSX.Element {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [stats, setStats] = useState<LibraryStats | null>(initialStats);
@@ -65,8 +66,8 @@ export function PlacesClient({
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [personMenuOpen, setPersonMenuOpen] = useState(false);
 
-  const [points, setPoints] = useState<GeoPhotoPoint[]>([]);
-  const [loadingPoints, setLoadingPoints] = useState(true);
+  const [points, setPoints] = useState<GeoPhotoPoint[]>(initialPoints ?? []);
+  const [loadingPoints, setLoadingPoints] = useState(initialPoints === null);
   const [bounds, setBounds] = useState<PlacesMapBounds | null>(null);
 
   const [photos, setPhotos] = useState<SearchMatch[]>([]);
@@ -136,7 +137,18 @@ export function PlacesClient({
     };
   }, [initialPeople]);
 
+  const skippedInitialPointsFetchRef = useRef(false);
+
   useEffect(() => {
+    if (
+      !skippedInitialPointsFetchRef.current &&
+      initialPoints !== null &&
+      selectedFolderId === null &&
+      selectedPersonId === null
+    ) {
+      skippedInitialPointsFetchRef.current = true;
+      return;
+    }
     let active = true;
     setLoadingPoints(true);
     fetchPlacesPoints({
@@ -153,7 +165,7 @@ export function PlacesClient({
     return () => {
       active = false;
     };
-  }, [selectedFolderId, selectedPersonId]);
+  }, [initialPoints, selectedFolderId, selectedPersonId]);
 
   useEffect(() => {
     if (!bounds) return;
