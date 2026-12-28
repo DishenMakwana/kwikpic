@@ -75,12 +75,14 @@ export const getPersonTimelineData = cache(
       limit?: number;
       offset?: number;
       folderId?: number | null;
+      only?: boolean;
     } = {}
   ): Promise<PersonTimelineResponse> => {
     const limit = options.limit ?? 100;
     const offset = options.offset ?? 0;
     const folderId = options.folderId ?? null;
-    const key = `person_${personId}_${threshold ?? "default"}_${order}_${limit}_${offset}_${folderId ?? "all"}`;
+    const only = Boolean(options.only);
+    const key = `person_${personId}_${threshold ?? "default"}_${order}_${limit}_${offset}_${folderId ?? "all"}_${only ? "only" : "all"}`;
     const ttlMs = options.ttlMs ?? CACHE_TTLS.personTimelineMs;
 
     if (!options.bypassCache) {
@@ -106,6 +108,9 @@ export const getPersonTimelineData = cache(
       }
       if (typeof threshold === "number") {
         params.set("threshold", String(threshold));
+      }
+      if (only) {
+        params.set("only", "true");
       }
       const res = await fetch(
         `${getApiBaseUrl()}/api/people/${personId}?${params.toString()}`,

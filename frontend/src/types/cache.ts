@@ -15,9 +15,16 @@ export interface PhotoQueryParams {
   limit?: number;
   offset?: number;
   order?: "asc" | "desc";
+  sort?: "date" | "size";
   folderId?: number | null;
   favoritesOnly?: boolean;
   storageType?: "internal" | "external" | null;
 }
 
-export type CacheInvalidationScope = "all" | "stats" | "photos" | "people";
+export type CacheInvalidationScope =
+  | "all"
+  | "stats"
+  | "photos"
+  | "people"
+  | "albums"
+  | "memories";

@@ -14,6 +14,8 @@ export const CACHE_TTLS = {
   peopleMs: ONE_HOUR_MS,
   personTimelineMs: ONE_HOUR_MS,
   folderTreeMs: ONE_HOUR_MS,
+  albumsMs: ONE_HOUR_MS,
+  memoriesMs: 10 * 60 * 1000,
   staleGraceMs: ONE_HOUR_MS * 2,
 } as const;
 

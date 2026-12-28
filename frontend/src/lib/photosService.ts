@@ -21,10 +21,11 @@ function buildPhotosCacheKey(params: PhotoQueryParams): string {
   const limit = params.limit ?? 200;
   const offset = params.offset ?? 0;
   const order = params.order ?? "desc";
+  const sort = params.sort ?? "date";
   const folder = params.folderId ?? "all";
   const fav = params.favoritesOnly ? "fav" : "all";
   const storage = params.storageType ?? "all";
-  return `photos_${limit}_${offset}_${order}_${folder}_${fav}_${storage}`;
+  return `photos_${limit}_${offset}_${order}_${sort}_${folder}_${fav}_${storage}`;
 }
 
 export const getPhotosPage = cache(
@@ -52,6 +53,7 @@ export const getPhotosPage = cache(
         limit: String(params.limit ?? 200),
         offset: String(params.offset ?? 0),
         order: params.order ?? "desc",
+        sort: params.sort ?? "date",
       });
       if (params.folderId !== null && params.folderId !== undefined) {
         qs.set("folder_id", String(params.folderId));
