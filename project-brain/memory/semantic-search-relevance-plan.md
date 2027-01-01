@@ -1,5 +1,13 @@
 # Implementation Plan: Semantic Image Search Relevance Upgrades (No Model Change)
 
+> [!NOTE] Implemented Status (2026-12-29)
+> Shipped in `backend/app/services/semantic_ranker.py`, `backend/app/services/query_parser.py`, `backend/app/db.py`, and `backend/app/main.py` (commit `ca37aa6`). Final live parameters differ slightly from the original draft below for CoreML latency & precision:
+> - **Prompt ensemble:** 2 templates (`0.45` raw + `0.55` `"a photo of ..."`) for `<= 5` words, bounded LRU cache (`128`).
+> - **Mean-centering:** `alpha=0.25` with precentered matrix cache.
+> - **Adaptive cutoff:** `z=2.2` (`mean + 2.2 * std`) + top-gap floor (`0.045`), always honoring explicit `Strict`/`Broad` presets.
+> - **Hybrid RRF (`k=60`):** semantic weight `1.0 + 0.015 * score`; text weight `1.35` with bonuses `fts/ocr +0.004`, `filename +0.003`, `folder +0.0015`.
+> - **Re-ranking adjustments:** clutter penalty `-0.0045` (`screenshot|document|whatsapp`), blur penalty `-0.0030` (`< 50.0`), favorite boost `+0.0018`.
+
 > Saved locally from planning review. All upgrades keep `Xenova/clip-vit-base-patch32` with **zero DB migrations**, **zero new model downloads**, and **zero photo re-indexing**.
 
 ---

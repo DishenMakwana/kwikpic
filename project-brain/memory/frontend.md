@@ -1,20 +1,31 @@
 # Frontend Domain (`frontend/`)
 
-## Pages & Layout
-- `src/app/`: App Router pages (`/`, `/photos`, `/favorites`, `/google-photos`, `/library`, `/people`, `/people/[id]` + `loading.tsx`), plus `/api/cache/invalidate`.
-- Every SSR `page.tsx` runs `Promise.all([...])` with 1-hour global caches (`statsService.ts`, `photosService.ts`, `peopleService.ts`, `googlePhotosService.ts`).
+## Structure
+- `src/app/`: **22** App Router pages (`export const dynamic = "force-dynamic"`), paired `loading.tsx` skeletons, plus `src/app/api/cache/invalidate/route.ts`.
+- `src/data/cache.ts`: `CACHE_LIMITS`, `CACHE_TTLS` (`statsActiveMs = 3_000`, `memoriesMs = 600_000`, idle caches `= 3_600_000`, `staleGraceMs = 7_200_000`), `getDynamicStatsTtlMs`, `getApiBaseUrl`.
+- `src/types/`: Centralized TypeScript types (`best-shots.ts`, `cache.ts`, `components.ts`, `explore.ts`, `face-search.ts`, `insights.ts`, `photo-export.ts`, `studio.ts`). Never define `interface` or `type` inside `src/components/**`.
+- `src/hooks/`: `usePhotoActions.ts` (bulk favorite, ZIP download via `POST /api/photos/download-zip`, bulk trash delete).
+
+## Service Layer (`src/lib/`, 19 modules)
+- **13 Cached SSR/Client Services** (`React.cache` + `getGlobalCache` from `cacheRegistry.ts`):
+  - `albumsService.ts`, `bestShotsService.ts`, `cullingService.ts`, `exploreService.ts`, `googlePhotosService.ts`, `insightsService.ts`, `memoriesService.ts`, `peopleService.ts`, `photosService.ts`, `placesService.ts`, `statsService.ts`, `studioService.ts`, `utilitiesService.ts`.
+- **API & Utilities:**
+  - `api.ts` — typed HTTP client, `invalidateCache(prefix, scope)`, `thumbnailUrl`, `fullImageUrl`, `convertToBrowserImage`, `searchByFace`, `previewPhotosExport`, `exportPhotosCopies`, scan/album/memory/people/places/utilities helpers.
+  - `cacheRegistry.ts` — `BoundedMap`, `getGlobalCache`, `clearAllGlobalCaches` on `globalThis.__appCacheRegistry`.
+  - `lightboxUrl.ts` — `getPhotoIdFromUrl` / `setPhotoIdInUrl`.
+  - `face-colors.ts`, `toast.ts`, `whatsapp.ts`.
 
 ## Key Components (`src/components/`)
-- **Face Search (`/`)**: `FaceSearchClient.tsx`, `ReferenceUploader.tsx` (handles `/?face_id=...` auto-search & save via `activeFaceId` without re-detecting tight crops, HEIC/DNG preview conversion, threshold slider `0.20–0.80`), `CameraCaptureModal.tsx`, `ResultsGrid.tsx`.
-- **Gallery & Favorites (`/photos`, `/favorites`)**: `SyncedPhotosView.tsx` (200/page infinite scroll, Internal/External storage filter, searchable `All Folders` dropdown, full-height empty state).
-- **Timeline & Lightbox**:
-  - `PhotoTimelineView.tsx`: Date-grouped justified rows (`useMemo` `laidOutMonths`, `decoding="async"`, `[content-visibility:auto]`, hover face boxes, favorite star, selection).
-  - `PhotoLightbox.tsx`: Cursor zoom (`100%–400%`) & pan, EXIF/GPS Maps link, Open in Finder, Copy Path, Download, and **Apple-style bottom-right face strip** (10 fixed-width `w-11` faces + `snap-x` scroll, `ring-1` border, saved people sorted first → `/people/{id}`, unregistered faces → `/?face_id={id}`).
-- **People (`/people`, `/people/[id]`)**: `PeopleDirectoryClient.tsx` (`?v=updated_at` avatar cache-busting, pin, group creation, rename, delete modal), `PersonTimelineClient.tsx` (2-row header card, Threshold left, `All Folders` match-count dropdown + `Face Boxes` + `Newest ↓` right, `PAGE_SIZE=100` infinite scroll, `window.history.replaceState` URL sync).
-- **Google Photos (`/google-photos`)**: `GooglePhotosPageClient.tsx`, `GooglePhotosSyncCard.tsx` (Google Picker default tab + Takeout Import, StrictMode `handledOAuthRef` guard, live SSE `/api/index/events` + polling progress bar isolated from `FolderScanner`, `ConfirmDeleteModal` on disconnect).
-- **Photo Library (`/library`)**: `LibraryClient.tsx`, `FolderScanner.tsx` (folder tree preview, `min-w-0 break-all` card names, `Sync Local Folder` ignores `source === "google_photos"`, `DeleteFolderModal`).
-- **Shared**: `Sidebar.tsx`, `SelectionDock.tsx` + `hooks/usePhotoActions.ts` (bulk favorite, ZIP download, bulk delete skipping offline files), `ConfirmDeleteModal.tsx`, `PageTransition.tsx`.
-
-## Types & Utils
-- `src/types/`: `components.ts`, `face-search.ts`, `cache.ts` (all component prop interfaces centralized here).
-- `src/lib/`: `api.ts`, `cacheRegistry.ts`, `statsService.ts`, `photosService.ts`, `peopleService.ts`, `googlePhotosService.ts`, `face-colors.ts`.
+- **Navigation & Shared:** `Sidebar.tsx` (collapsible 4-group nav: Browse & Search, Curated & Collections, Create, Cleanup & Sources), `PageTransition.tsx`, `PageSkeletons.tsx`, `SelectionDock.tsx` (with optional `onOpenExportCopies`), `ExportCopiesModal.tsx` (batch/single copy export with presets, custom format/quality/size, metadata policy defaulting to `preserve`, naming/collision options, and live dry-run preview), `ConfirmDeleteModal.tsx`, `DeleteFolderModal.tsx`.
+- **Timeline & Lightbox:** `PhotoTimelineView.tsx` (justified date-grouped rows, hover face boxes, favorite star, range select), `PhotoLightbox.tsx` (100%–400% cursor zoom, 90° rotation, bottom-right quality-gated face strip, OCR drawer, EXIF/GPS, Reveal, Download, Move to Trash).
+- **Face Search (`/`):** `FaceSearchClient.tsx`, `ReferenceUploader.tsx` (`/?face_id=` direct DB embedding), `CameraCaptureModal.tsx`, `ResultsGrid.tsx`.
+- **Gallery & Favorites (`/photos`, `/favorites`):** `SyncedPhotosView.tsx` (200/page infinite scroll, folder & storage filters, hybrid semantic/OCR search bar with precision presets).
+- **Explore (`/explore`, `/explore/[slug]`):** `explore/ExploreClient.tsx`, `explore/ExploreDetailClient.tsx`.
+- **Best Shots (`/best-shots`):** `best-shots/BestShotsClient.tsx` (`folder`, `tier`, `focus`, `sort`, `order`).
+- **People (`/people`, `/people/[id]`):** `PeopleDirectoryClient.tsx` (groups, pins, Suggested People clusters), `PersonTimelineClient.tsx` (100/page, threshold slider, `only` exclusive solo/group filter, folder match dropdown, add reference, recompute).
+- **Places (`/places`):** `PlacesClient.tsx` (dynamically imports `PlacesMapCanvas` with `ssr: false`), `PlacesMapCanvas.tsx` (`maplibre-gl` `^6.21.0`, Carto Dark Matter GL style, `/maplibre-gl-worker.mjs`).
+- **Memories (`/memories`, `/memories/[id]/preview`, `/memories/[id]`):** `MemoriesClient.tsx`, `MemoryStoryModal.tsx`, `MemoryPreviewSkeleton.tsx`.
+- **Albums (`/albums`, `/albums/[id]`):** `AlbumsClient.tsx`, `AlbumDetailClient.tsx`, `SmartAlbumModal.tsx`, `AddToAlbumModal.tsx`.
+- **Creative Studios (`/collage`, `/slideshow`, `/studio`):** `studio/StudioClient.tsx`, `studio/InteractiveCollageStage.tsx`, `studio/collageRenderer.ts`, `studio/InteractiveSlideshowStage.tsx`, `studio/slideshowRenderer.ts`, `studio/StudioGalleryPickerModal.tsx`.
+- **Cleanup & Insights (`/culling`, `/utilities`, `/insights`):** `CullingClient.tsx`, `UtilitiesClient.tsx`, `insights/InsightsClient.tsx` (+ Heatmap, Exposure Histograms, Storage Charts, Gear Leaderboard, Largest Photos cards).
+- **Sources (`/google-photos`, `/library`):** `GooglePhotosPageClient.tsx`, `GooglePhotosSyncCard.tsx`, `LibraryClient.tsx`, `FolderScanner.tsx`.

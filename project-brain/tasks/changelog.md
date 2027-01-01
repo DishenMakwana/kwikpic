@@ -1,5 +1,25 @@
 # Engineering Changelog
 
-- **2026-12-09:** Initialized `project-brain/` runtime (`memory/features.md` in-depth feature specs); updated `README.md`; added `googlePhotosService.ts` parallel SSR + 1h cache; centralized `GooglePhotosSyncCardProps`; cleaned `knip` findings.
-- **2026-12-08:** Added `/google-photos` (Google Picker API + Takeout Importer + isolated SSE progress + disconnect confirmation), `/people/[id]` SQL pagination + folder match filter + `loading.tsx`, `dev.sh` port cleanup, and `3×2`/`3×3` group avatars.
-- **2026-12-07:** Added Lightbox Apple-style face strip with quality filtering (`det_score`, `size`, blur, frontal pose), `face_id` search/save, and `1h` crop caching.
+- **2026-12-30 (`working-tree`):** Shipped `TASK-20261230-01` **Export Copies** alongside existing downloads (`photo_export.py`, `POST /api/photos/export/preview`, `POST /api/photos/export`, `get_photos_for_export`, `test_photo_export.py` 9 tests, `ExportCopiesModal.tsx`, `types/photo-export.ts`, integrated into `SelectionDock`, `SyncedPhotosView`, `AlbumDetailClient`, and `PhotoLightbox`). Default `metadata_mode = "preserve"`. Custom-styled modal dropdowns. Marked `TASK-20261230-02` through `TASK-20261230-09` as `Won't implement`. Removed unused export on `PhotoExportPreviewItem` (`npx knip` clean).
+- **2026-12-29 (`ca37aa6` + staged):** Shipped `semantic_ranker.py` hybrid CLIP + OCR/FTS RRF search engine (`k=60`, 2-template ensemble `0.45`/`0.55`, LRU 128, mean-centering `alpha=0.25`, adaptive cutoff `z=2.2` + gap `0.045`, clutter/blur/favorite reranking) and `test_semantic_relevance.py`. Refreshed `project-brain/` documentation suite (templates, `features/index.md`, core `memory/*.md`, tasks, cache, `AGENTS.md`).
+- **2026-12-28 (`4dfa20d`, `700afb5`):** Added `albumsService.ts` & `memoriesService.ts` caching (`memoriesMs = 10 min`), expanded `/api/cache/invalidate` scopes (`albums`, `memories`), and added `AGENTS.md`.
+- **2026-12-27 (`f97cf85`, `fd9e28e`):** Added `placesService.ts` SSR caching on `/places` and `lightboxUrl.ts` (`?photo=` URL sync).
+- **2026-12-26 (`ff22dab`):** Added exclusive solo/group (`only=1|true`) filtering tests for `/people/[id]`.
+- **2026-12-25 (`9020680`):** Enhanced culling data fetching and `cullingService.ts` caching.
+- **2026-12-24 (`c7cd079`):** Enhanced cross-platform macOS + Windows compatibility (`dev.ps1`, platform-gated OCR, reveal, `/[/\\]/` path splitting).
+- **2026-12-23 (`ba8bf91`):** Added loading skeletons for Google Photos, Library, and Photos pages.
+- **2026-12-22 (`e6c5107`):** Added interactive Collage & Slideshow Video studio renderers and pickers (`/collage`, `/slideshow`, `/studio`).
+- **2026-12-21 (`280df55`):** Added Best Shots aesthetic/quality scoring service and `/best-shots` UI (`folder`, `tier`, `focus`, `sort`, `order`).
+- **2026-12-20 (`0c9668b`):** Added AI "Things & Scenes" Explorer (`/explore`, `/explore/[slug]`) with 12 curated CLIP categories.
+- **2026-12-19 (`355fb62`):** Added Library Insights analytics components (`/insights`).
+- **2026-12-18 (`0dfa326`):** Added `UtilitiesBackfillService`, `photo_ocr` (GIN `idx_photo_ocr_fts`), Apple Vision / RapidOCR, and `/utilities`.
+- **2026-12-17 (`b3b7826`):** Added Manual & Smart Albums (`rules_json TEXT`, `POST /api/albums/smart-preview`), ZIP download, and `is_locked = FALSE` guard.
+- **2026-12-16 (`0bfd70f`):** Added Memories service, `memory_interactions` daily rotation, story modal, preview page, and tests.
+- **2026-12-15 (`7bac74c`):** Added interactive MapLibre GL Places map (`/places`, `PlacesMapCanvas`) and tests.
+- **2026-12-14 (`427488d`):** Added unknown face auto-clustering (`face_clustering.py`), Suggested People UI, and tests.
+- **2026-12-13 (`8d703b7`):** Added smart duplicate & burst culling service (`culling.py`), `/culling` UI, and tests.
+- **2026-12-12 (`4b2e19f`):** Added local CLIP semantic search, backfill service, hybrid query parser, and `photo_embeddings`.
+- **2026-12-11 (`fd56828`):** Multi-feature baseline release commit.
+- **2026-12-09:** Initialized `project-brain/` runtime (`memory/features.md`); updated `README.md`; added `googlePhotosService.ts` parallel SSR + 1h cache; cleaned `knip` findings.
+- **2026-12-08:** Added `/google-photos` (Google Picker API + Takeout Importer + isolated SSE progress), `/people/[id]` SQL pagination + folder filter + `loading.tsx`, and `3×2`/`3×3` group avatars.
+- **2026-12-07:** Added Lightbox Apple-style face strip with quality filtering, `face_id` search/save, and `1h` crop caching.

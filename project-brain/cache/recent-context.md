@@ -1,3 +1,8 @@
-# Recent Context
-- Last initialized `project-brain/` v2 knowledge base and updated `README.md` for KwikPic.
-- All frontend pages use parallel `Promise.all` SSR + 1h `cacheRegistry` caches; `knip`, `tsc`, `eslint`, and `pytest` are clean.
+# Recent Context (2026-12-29)
+
+- **Repo Scale:** **22** Next.js 16.5.0 App Router pages (with paired `loading.tsx` skeletons), **75** FastAPI endpoints (`backend/app/main.py`), **16** backend service modules (`backend/app/services/`), **13** PostgreSQL tables (`mvs: []` — no Materialized Views), **70** pytest tests across 17 test files.
+- **Cross-Platform:** Full **macOS** (Apple Silicon CoreML, Apple Vision OCR, `sips` `.dng` decode, `open -R`) and **Windows 10/11** (`dev.ps1`, ONNX CPU, `rapidocr-onnxruntime`, `explorer /select`, `/[/\\]/` path splitting) support.
+- **Search Upgrade (`ca37aa6`):** Hybrid semantic + OCR/FTS search via `semantic_ranker.py` (2-template CLIP ensemble `0.45`/`0.55` LRU 128, mean-centering `alpha=0.25`, adaptive cutoff `z=2.2` + gap `0.045`, RRF `k=60` fusing semantic + `photo_ocr` GIN FTS/filename/folder, clutter `-0.0045`, blur `-0.0030` `<50.0`, favorite `+0.0018`).
+- **Key Verified Facts:** MapLibre GL `^6.21.0` (`PlacesMapCanvas` with Carto Dark Matter GL style + `/maplibre-gl-worker.mjs`); `POST /api/photos/download-zip`; `/api/search/semantic/{status,backfill,cancel}`; `POST /api/albums/smart-preview` + `albums.rules_json TEXT`; Best Shots params `folder, tier, focus, sort, order`; `/people/[id]` `only=1|true` filter; dominant color columns dropped; `photos.is_locked = FALSE` guarded everywhere; `send2trash` skips offline external files.
+- **Caching:** `CACHE_TTLS.statsActiveMs = 3_000`, `memoriesMs = 600_000` (10 min), idle caches `= 3_600_000` (1 hour); `/api/cache/invalidate` scopes: `all | stats | photos | people | albums | memories`.
+- **Docs Rollup:** Added canonical templates, `project-brain/features/index.md` (15 slugs), refreshed core `memory/*.md`, `tasks/{completed,changelog,feature-roadmap}.md`, and `AGENTS.md`. Left the 6 staged historical plan docs in `project-brain/tasks/` untouched.
