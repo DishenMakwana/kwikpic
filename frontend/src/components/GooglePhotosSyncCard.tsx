@@ -24,6 +24,7 @@ import {
   startTakeoutImport,
   syncGooglePickerSession,
 } from "@/lib/api";
+import type { GooglePhotosSyncCardProps } from "@/types/components";
 import type {
   GoogleAccountItem,
   PickerSyncStatus,
@@ -31,11 +32,8 @@ import type {
   TakeoutImportStatus,
 } from "@/types/face-search";
 
-interface GooglePhotosSyncCardProps {
-  onImportComplete?: () => void;
-}
-
 export function GooglePhotosSyncCard({
+  initialAccounts = null,
   onImportComplete,
 }: GooglePhotosSyncCardProps): JSX.Element {
   const [tab, setTab] = useState<"takeout" | "picker">("picker");
@@ -43,14 +41,20 @@ export function GooglePhotosSyncCard({
   // Takeout state
   const [sourcePath, setSourcePath] = useState("");
   const [accountLabel, setAccountLabel] = useState("personal_google");
-  const [destDir, setDestDir] = useState("");
+  const [destDir, setDestDir] = useState(
+    initialAccounts?.default_dest_dir ?? ""
+  );
   const [takeoutStatus, setTakeoutStatus] =
     useState<TakeoutImportStatus | null>(null);
   const [takeoutError, setTakeoutError] = useState<string | null>(null);
 
   // Picker state
-  const [configured, setConfigured] = useState(false);
-  const [accounts, setAccounts] = useState<GoogleAccountItem[]>([]);
+  const [configured, setConfigured] = useState(
+    initialAccounts?.configured ?? false
+  );
+  const [accounts, setAccounts] = useState<GoogleAccountItem[]>(
+    initialAccounts?.accounts ?? []
+  );
   const [pickerError, setPickerError] = useState<string | null>(null);
   const [pickerMessage, setPickerMessage] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<{

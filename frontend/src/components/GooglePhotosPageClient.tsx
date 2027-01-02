@@ -5,12 +5,13 @@ import { GooglePhotosSyncCard } from "@/components/GooglePhotosSyncCard";
 import { PageTransition } from "@/components/PageTransition";
 import { Sidebar } from "@/components/Sidebar";
 import { fetchStats, getCachedStats } from "@/lib/api";
-import type { LibraryClientProps } from "@/types/components";
+import type { GooglePhotosPageClientProps } from "@/types/components";
 import type { LibraryStats } from "@/types/face-search";
 
 export function GooglePhotosPageClient({
   initialStats = null,
-}: LibraryClientProps): JSX.Element {
+  initialAccounts = null,
+}: GooglePhotosPageClientProps): JSX.Element {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [stats, setStats] = useState<LibraryStats | null>(initialStats);
 
@@ -51,7 +52,10 @@ export function GooglePhotosPageClient({
             </p>
           </div>
 
-          <GooglePhotosSyncCard onImportComplete={refreshStats} />
+          <GooglePhotosSyncCard
+            initialAccounts={initialAccounts}
+            onImportComplete={refreshStats}
+          />
         </PageTransition>
       </main>
     </div>
